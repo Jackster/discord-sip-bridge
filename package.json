@@ -1,0 +1,35 @@
+{
+  "name": "discord-sip-bridge",
+  "version": "0.1.0",
+  "description": "Lightweight Discord <-> SIP telephone voice bridge for Wispbyte free hosting",
+  "license": "MIT",
+  "private": true,
+  "main": "dist/index.js",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "diag": "npm run build && node dist/diag/diag-cli.js",
+    "test": "tsx --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@discordjs/opus": "0.11.0",
+    "@discordjs/voice": "0.19.2",
+    "discord.js": "14.28.1",
+    "libsodium-wrappers": "0.8.4"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  },
+  "allowScripts": {
+    "@discordjs/opus@0.11.0": true,
+    "esbuild@0.28.2": true
+  }
+}
