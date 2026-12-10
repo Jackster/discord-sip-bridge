@@ -7,14 +7,24 @@ Linux container, custom panel, `/home/container`). Runtime requirement:
 
 ## The 8-minute workflow
 
-1. **Create the Wispbyte Node.js instance** (Node 22/24). Note the one port
-   the panel allocates to the instance — you will use it in step 3.
-2. **Get the files onto the instance**, either:
-   - upload `discord-sip-bridge-deploy.zip` (built by `npm run package:deploy`)
-     and unzip it in the instance root, or
-   - connect your GitHub repository if the panel offers it
-     (see `docs/GITHUB-DEPLOYMENT.md`), or
-   - upload the repo contents without `node_modules/`, `dist/`, `.git/`.
+1. **Create the Wispbyte Node.js instance.** ⚠️ In Startup → Docker Image,
+   explicitly select the **Node 22** image (e.g. `nodejs_22`, Node 22.23.x) —
+   the default image may be Node 19, which this bot cannot run on
+   (`@discordjs/voice` requires Node ≥ 22.12). Confirm the version banner at
+   server start. Note the one port the panel allocates — you need it in step 3.
+2. **Get the files onto the instance** — pick one (details and gotchas in
+   `docs/GITHUB-DEPLOYMENT.md`):
+   - **GitHub Clone (best for updates):** server sidebar → GitHub page; on a
+     fresh, *empty* server enter your repo URL + branch (token auth for
+     private repos), **disable "Skip install on upload"**, then Clone.
+     Later updates: GitHub page → Pull (optionally enable "Auto-update on
+     startup", which runs `git pull` each boot — know that a credential
+     prompt can hang boot; remedy is `AUTO_UPDATE=0`). Push-triggered
+     auto-redeploy is **not** verified to exist.
+   - **ZIP upload:** upload `discord-sip-bridge-deploy.zip` (built by
+     `npm run package:deploy`) via Files → Upload and unarchive it in the
+     instance root (~0.5 MB; SFTP is premium-only, the file manager is not).
+   - **Manual upload:** repo contents without `node_modules/`, `dist/`, `.git/`.
 3. **Enter credentials** in the panel's environment-variable editor (preferred)
    or in a `.env` file in the instance root (start from `.env.example`):
    - `DISCORD_TOKEN` *(required)*
