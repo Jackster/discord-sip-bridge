@@ -1,0 +1,130 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import type { VoiceConnection } from '@discordjs/voice';
+import { AudioBridge, SipAudioPort } from '../src/bridge/audio-bridge';
+import { OpusCodec } from '../src/bridge/opus-codec';
+import { CodecKind, decodeAlaw, encodeAlaw, SILENCE_BYTE } from '../src/media/g711';
+import { buildRtp } from '../src/media/rtp';
+import { Metrics } from '../src/core/metrics';
+import { createLogger } from '../src/util/logger';
+
+class FakeSip implements SipAudioPort {
+  frames: Buffer[] = [];
+  session(): { codec: CodecKind; payloadType: number; telephoneEventPt: number | null } {
+    return { codec: 'PCMA', payloadType: 8, telephoneEventPt: 101 };
+  }
+  sendEncodedFrame(payload: Buffer): void {
+    this.frames.push(Buffer.from(payload));
+  }
+  async sendDtmf(): Promise<boolean> {
+    return true;
+  }
+}
+
+function fakeConnection() {
+  const speaking = new EventEmitter();
+  const streams = new Map<string, PassThrough>();
+  const conn = {
+    receiver: {
+      speaking,
+      subscribe: (userId: string) => {
+        const s = new PassThrough();
+        streams.set(userId, s);
+        return s;
+      },
+    },
+    subscribe: () => ({ unsubscribe: () => undefined }),
+    on: () => conn,
+  } as unknown as VoiceConnection;
+  return { conn, speaking, streams };
+}
+
+function sinePcm16(samples: number, rate: number, freq: number, amp = 8000): Int16Array {
+  const out = new Int16Array(samples);
+  for (let i = 0; i < samples; i++) {
+    out[i] = Math.round(amp * Math.sin((2 * Math.PI * freq * i) / rate));
+  }
+  return out;
+}
+
+function rms(samples: Int16Array): number {
+  let sum = 0;
+  for (const s of samples) sum += s * s;
+  return Math.sqrt(sum / Math.max(1, samples.length));
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+test('bridge: SIP RTP in, Discord Opus in -> G.711 frames out; mute silences Discord->SIP', async () => {
+  const { conn, speaking, streams } = fakeConnection();
+  const sip = new FakeSip();
+  const metrics = new Metrics();
+  let voiceLost = false;
+  const bridge = new AudioBridge({
+    connection: conn,
+    sip,
+    logger: createLogger('error', []),
+    metrics,
+    isIgnoredUser: () => false,
+    onVoiceLost: () => {
+      voiceLost = true;
+    },
+  });
+
+  await bridge.startRinging(); // ringing mode: player attaches, tick starts
+  bridge.goLive();
+
+  // SIP -> bridge: 10 frames of 440 Hz A-law RTP, in order.
+  let seq = 1000;
+  let ts = 0;
+  const sipPcm = sinePcm16(160, 8000, 440);
+  const sipFrame = encodeAlaw(sipPcm);
+  for (let i = 0; i < 10; i++) {
+    bridge.handleSipRtp(
+      buildRtp({ payloadType: 8, sequenceNumber: seq++, timestamp: ts, ssrc: 42, payload: sipFrame }),
+    );
+    ts += 160;
+  }
+
+  // Discord -> bridge: user1 speaks a 440 Hz tone at 48 kHz stereo, Opus-encoded.
+  speaking.emit('start', 'user1');
+  const userStream = streams.get('user1');
+  assert.ok(userStream, 'bridge subscribed to user1 stream');
+  const opus = new OpusCodec(48000, 2);
+  const mono48 = sinePcm16(960, 48000, 440);
+  const stereo = Buffer.alloc(960 * 2 * 2);
+  for (let i = 0; i < 960; i++) {
+    stereo.writeInt16LE(mono48[i], i * 4);
+    stereo.writeInt16LE(mono48[i], i * 4 + 2);
+  }
+  const packet = opus.encodeStereoPcm48(stereo);
+  for (let i = 0; i < 12; i++) userStream!.write(packet);
+
+  await wait(450);
+
+  assert.ok(metrics.get('rtp.packetsReceived') >= 10, `rtp received counter=${metrics.get('rtp.packetsReceived')}`);
+  assert.ok(sip.frames.length >= 10, `expected >=10 outbound G.711 frames, got ${sip.frames.length}`);
+  for (const f of sip.frames.slice(-5)) assert.equal(f.length, 160, '20ms A-law frame is 160 bytes');
+
+  // The Discord tone should now be present in the outbound G.711 frames (energy check).
+  const lastFrames = sip.frames.slice(-6);
+  const energies = lastFrames.map((f) => rms(decodeAlaw(f)));
+  assert.ok(
+    energies.some((e) => e > 200),
+    `expected tone energy in outbound frames, energies=${energies.map((e) => Math.round(e)).join(',')}`,
+  );
+
+  // Muting the Discord side must produce pure A-law silence toward the SIP caller.
+  bridge.mutedDiscord = true;
+  sip.frames = [];
+  await wait(250);
+  assert.ok(sip.frames.length >= 5);
+  for (const f of sip.frames) {
+    assert.ok(f.every((b) => b === SILENCE_BYTE.PCMA), 'muted Discord feed must be A-law silence');
+  }
+  assert.equal(voiceLost, false);
+
+  await bridge.stop();
+});
