@@ -56,6 +56,10 @@ export const DEFAULT_PROFILE: SipProfileConfig = {
 export interface EnvConfig {
   discordToken: string;
   discordClientId: string;
+  /** Optional hard binding: if set, the bot only operates in this Discord guild. */
+  discordGuildId: string;
+  /** Optional owner user ID: may administer/control calls in the bound guild. */
+  discordOwnerId: string;
 
   sipHost: string;
   sipPort: number;
@@ -67,6 +71,8 @@ export interface EnvConfig {
   sipOutboundProxy: string;
   sipDisplayName: string;
   sipRegisterInterval: number;
+  /** Keepalive seconds: TCP/TLS CRLF ping (RFC 5626) and UDP OPTIONS cadence. */
+  sipKeepAliveInterval: number;
 
   sipLocalPort: number;
   rtpPortMin: number;

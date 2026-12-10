@@ -103,10 +103,10 @@ class FakeUa extends EventEmitter implements SipUaLike {
 
 function makeEnv(): EnvConfig {
   return {
-    discordToken: 't', discordClientId: '1',
+    discordToken: 't', discordClientId: '1', discordGuildId: '', discordOwnerId: '',
     sipHost: 'sip.example.com', sipPort: 5060, sipUsername: 'u', sipAuthUsername: 'u',
     sipPassword: 'p', sipDomain: 'sip.example.com', sipTransport: 'udp',
-    sipOutboundProxy: '', sipDisplayName: 'Discord Phone', sipRegisterInterval: 300,
+    sipOutboundProxy: '', sipDisplayName: 'Discord Phone', sipRegisterInterval: 300, sipKeepAliveInterval: 30,
     sipLocalPort: 5060, rtpPortMin: 10000, rtpPortMax: 10010,
     sipPublicAddress: '', stunServer: 'stun.l.google.com:19302',
     logLevel: 'error', configPath: './data/config.json',

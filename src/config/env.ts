@@ -64,6 +64,8 @@ export function loadEnv(cwd: string = process.cwd()): EnvConfig {
   return {
     discordToken: pick(vars, 'DISCORD_TOKEN'),
     discordClientId: pick(vars, 'DISCORD_CLIENT_ID'),
+    discordGuildId: pick(vars, 'DISCORD_GUILD_ID'),
+    discordOwnerId: pick(vars, 'DISCORD_OWNER_ID'),
     sipHost,
     sipPort: pickInt(vars, 'SIP_PORT', 5060),
     sipUsername,
@@ -75,6 +77,7 @@ export function loadEnv(cwd: string = process.cwd()): EnvConfig {
     sipOutboundProxy: pick(vars, 'SIP_OUTBOUND_PROXY'),
     sipDisplayName: pick(vars, 'SIP_DISPLAY_NAME', 'Discord Phone'),
     sipRegisterInterval: pickInt(vars, 'SIP_REGISTER_INTERVAL', 300),
+    sipKeepAliveInterval: Math.min(300, Math.max(5, pickInt(vars, 'SIP_KEEPALIVE_INTERVAL', 30))),
     sipLocalPort: pickInt(vars, 'SIP_LOCAL_PORT', 5060),
     rtpPortMin: pickInt(vars, 'RTP_PORT_MIN', 10000),
     rtpPortMax: pickInt(vars, 'RTP_PORT_MAX', 10010),

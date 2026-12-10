@@ -110,6 +110,38 @@ export function canControlCall(m: GuildMember, profile: SipProfileConfig): boole
   });
 }
 
+/**
+ * Guild binding (deployment safety): the bot must only be administered/
+ * controlled from ONE explicitly authorised Discord server.
+ * Precedence: DISCORD_GUILD_ID env (hard bind) > profile.guildId (set by the
+ * first completed /sip setup) > unbound (first guild to configure wins).
+ */
+export function guildBindingAllows(env: EnvConfig, profile: SipProfileConfig, guildId: string | null): boolean {
+  if (!guildId) return false;
+  if (env.discordGuildId) return guildId === env.discordGuildId;
+  if (profile.guildId) return guildId === profile.guildId;
+  return true;
+}
+
+/** True if `userId` is the configured bot owner (DISCORD_OWNER_ID). */
+export function isBotOwner(env: EnvConfig, userId: string | undefined | null): boolean {
+  return Boolean(env.discordOwnerId && userId && env.discordOwnerId === userId);
+}
+
+const GUILD_BINDING_DENIAL =
+  'This bot is bound to a different Discord server (or not set up yet). ' +
+  'Run /sip setup in the intended server first; administrators of other servers cannot reconfigure this bot.';
+
+export function canAdminister(env: EnvConfig, member: GuildMember | null, profile: SipProfileConfig, userId: string): boolean {
+  if (isBotOwner(env, userId)) return true;
+  return member !== null && isAdminMember(member, profile);
+}
+
+export function canControl(env: EnvConfig, member: GuildMember | null, profile: SipProfileConfig, userId: string): boolean {
+  if (isBotOwner(env, userId)) return true;
+  return member !== null && canControlCall(member, profile);
+}
+
 const DTMF_PATTERN = /^[0-9*#]+$/;
 const DTMF_MAX_LENGTH = 32;
 
@@ -326,7 +358,7 @@ export function createBot(svc: BotServices): {
   async function handleSipCommand(interaction: ChatInputCommandInteraction): Promise<void> {
     const member = resolveGuildMember(interaction);
     const profile = svc.profile();
-    if (!member || !isAdminMember(member, profile)) {
+    if (!canAdminister(svc.env, member, profile, interaction.user.id)) {
       await interaction.reply({
         content: 'You need the Administrator permission to use /sip commands.',
         ephemeral: true,
@@ -338,6 +370,10 @@ export function createBot(svc: BotServices): {
         content: 'This command can only be used in a guild.',
         ephemeral: true,
       });
+      return;
+    }
+    if (!guildBindingAllows(svc.env, profile, interaction.guildId)) {
+      await interaction.reply({ content: GUILD_BINDING_DENIAL, ephemeral: true });
       return;
     }
 
@@ -531,12 +567,16 @@ export function createBot(svc: BotServices): {
   async function handleCallCommand(interaction: ChatInputCommandInteraction): Promise<void> {
     const member = resolveGuildMember(interaction);
     const profile = svc.profile();
-    if (!member || !canControlCall(member, profile)) {
+    if (!canControl(svc.env, member, profile, interaction.user.id)) {
       await interaction.reply({
         content:
           'You are not allowed to control calls. You need Administrator, or a role in the profile allowed roles.',
         ephemeral: true,
       });
+      return;
+    }
+    if (!guildBindingAllows(svc.env, profile, interaction.guildId)) {
+      await interaction.reply({ content: GUILD_BINDING_DENIAL, ephemeral: true });
       return;
     }
 
@@ -637,7 +677,11 @@ export function createBot(svc: BotServices): {
   async function handleCallButton(interaction: ButtonInteraction): Promise<void> {
     const member = resolveGuildMember(interaction);
     const profile = svc.profile();
-    if (!member || !canControlCall(member, profile)) {
+    if (!guildBindingAllows(svc.env, profile, interaction.guildId)) {
+      await interaction.reply({ content: GUILD_BINDING_DENIAL, ephemeral: true });
+      return;
+    }
+    if (!canControl(svc.env, member, profile, interaction.user.id)) {
       await interaction.reply({
         content: 'You are not allowed to control this call.',
         ephemeral: true,

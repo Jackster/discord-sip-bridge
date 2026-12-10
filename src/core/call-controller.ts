@@ -330,7 +330,10 @@ export class CallController {
     try {
       await this.joinVoice(voiceChannel);
     } catch (err) {
-      logger.error(`Failed to join Discord voice channel: ${(err as Error).message}`);
+      logger.error(
+        `Failed to join Discord voice channel "${voiceChannel.name}": ${(err as Error).message} ` +
+          '(check Connect/Speak permissions and DAVE status via `npm run diag`)',
+      );
       handle.reject(603);
       await this.finishEnd('discord-disconnect');
       return;

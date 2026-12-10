@@ -39,6 +39,7 @@ async function main(): Promise<void> {
       rtpPortMin: env.rtpPortMin,
       rtpPortMax: env.rtpPortMax,
       registerInterval: env.sipRegisterInterval,
+      keepAliveIntervalSeconds: env.sipKeepAliveInterval,
       onRtpPacket: (pkt) => onRtpPacket(pkt),
       log: logger,
     });
@@ -96,7 +97,7 @@ async function main(): Promise<void> {
     if (readyOnce) return;
     readyOnce = true;
     logger.info('Discord bot connected');
-    const guildId = process.env.DISCORD_GUILD_ID || undefined;
+    const guildId = env.discordGuildId || undefined;
     try {
       await registerCommands(guildId);
       logger.info(guildId ? `Slash commands registered for guild ${guildId}` : 'Slash commands registered globally (may take up to 1h to appear everywhere)');

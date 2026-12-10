@@ -67,6 +67,9 @@ export class AudioBridge {
   mutedCaller = false;
   mutedDiscord = false;
   private dtmfFrames: Buffer[] = [];
+  private liveSinceMs = 0;
+  private warnedNoRtp = false;
+  private readyLogged = false;
 
   private readonly ringPcm = ukRingTone48();
   private ringPos = 0;
@@ -104,6 +107,8 @@ export class AudioBridge {
   goLive(): void {
     if (this.mode === 'ringing') {
       this.mode = 'live';
+      this.liveSinceMs = Date.now();
+      this.warnedNoRtp = false;
       this.mixer.reset();
       this.jitter.reset();
       this.deps.logger.info('Bidirectional audio bridge active');
@@ -196,6 +201,10 @@ export class AudioBridge {
         clearTimeout(this.voiceLostTimer);
         this.voiceLostTimer = null;
       }
+      if (!this.readyLogged) {
+        this.readyLogged = true;
+        logger.info('Discord voice connection ready (signalling + DAVE encryption session established)');
+      }
     });
     connection.on(VoiceConnectionStatus.Disconnected, () => {
       if (this.intentionalLeave || this.mode === 'stopped') return;
@@ -204,7 +213,10 @@ export class AudioBridge {
       if (this.voiceLostTimer) clearTimeout(this.voiceLostTimer);
       this.voiceLostTimer = setTimeout(() => {
         if (connection.state.status === VoiceConnectionStatus.Destroyed) return;
-        logger.error('Discord voice connection lost during call; terminating SIP call');
+        logger.error(
+          'Discord voice connection lost during call; terminating SIP call. ' +
+            'Usual causes: bot moved/kicked, missing Connect permission, or DAVE encryption failure (4017) — check the DAVE line in `npm run diag`.',
+        );
         this.deps.onVoiceLost();
       }, 5000);
       this.voiceLostTimer.unref?.();
@@ -237,6 +249,23 @@ export class AudioBridge {
       }
       this.deps.metrics.setGauge('audio.bufferDepth', this.jitter.depth());
       this.deps.metrics.setGauge('audio.activeSpeakers', this.mixer.activeSpeakers().length);
+      // One-way-audio watchdog (§6): if the SIP side sends no RTP shortly after
+      // answer, say so loudly and once — this is the classic NAT/provider RTP
+      // destination problem, distinct from Discord-side failures.
+      if (
+        this.mode === 'live' &&
+        !this.warnedNoRtp &&
+        this.liveSinceMs > 0 &&
+        Date.now() - this.liveSinceMs > 5000 &&
+        this.deps.metrics.get('rtp.packetsReceived') === 0
+      ) {
+        this.warnedNoRtp = true;
+        this.deps.logger.warn(
+          'No RTP packets received from the SIP caller 5s after answer: the caller will hear Discord, ' +
+            'but Discord will hear silence. Likely cause: provider RTP is not reaching this host ' +
+            '(NAT/firewall or wrong advertised RTP destination). Check /sip status counters and docs/DEPLOYMENT.md "Ports".',
+        );
+      }
     } catch (err) {
       this.deps.logger.warn(`Audio bridge tick error: ${(err as Error).message}`);
     }
