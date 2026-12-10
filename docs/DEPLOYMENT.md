@@ -1,138 +1,180 @@
-# Deployment guide — Wispbyte free tier
+# Deployment guide — Wispbyte free tier (exact steps)
 
 Target: Wispbyte free Discord-bot hosting (512 MB RAM / 1 GB disk / ~35% CPU,
-Linux container, custom panel, `/home/container`, startup `npm install`).
-See `docs/RESEARCH.md` for what is verified about the platform vs. what only
-the on-host diagnostic can settle.
+Linux container, custom panel, `/home/container`). Runtime requirement:
+**Node ≥ 22.12** (22 or 24 image). Platform facts and unknowns:
+`docs/RESEARCH.md`. GitHub-based deployment options: `docs/GITHUB-DEPLOYMENT.md`.
 
-## 1. Discord bot account
+## The 8-minute workflow
 
-1. Create the bot at <https://discord.com/developers/applications> → your app →
-   **Bot**: reset/copy the token, enable no privileged intents (not needed).
-   Copy the **Application ID** (= `DISCORD_CLIENT_ID`).
-2. Invite URL (OAuth2 → URL generator): scopes `bot` + `applications.commands`.
-   Bot permissions (least-privilege set):
-   View Channels, Connect, Speak, Send Messages, Embed Links,
-   Use Slash Commands. (Administrator works too but is not required.)
-3. Create a voice channel (e.g. `Phone Calls`) and a text channel for call
-   notifications in the target server. You will pick them in Discord via
-   `/sip setup` — no IDs to copy by hand.
+1. **Create the Wispbyte Node.js instance** (Node 22/24). Note the one port
+   the panel allocates to the instance — you will use it in step 3.
+2. **Get the files onto the instance**, either:
+   - upload `discord-sip-bridge-deploy.zip` (built by `npm run package:deploy`)
+     and unzip it in the instance root, or
+   - connect your GitHub repository if the panel offers it
+     (see `docs/GITHUB-DEPLOYMENT.md`), or
+   - upload the repo contents without `node_modules/`, `dist/`, `.git/`.
+3. **Enter credentials** in the panel's environment-variable editor (preferred)
+   or in a `.env` file in the instance root (start from `.env.example`):
+   - `DISCORD_TOKEN` *(required)*
+   - `DISCORD_CLIENT_ID` *(required unless you register commands manually)*
+   - `SIP_HOST`, `SIP_USERNAME`, `SIP_PASSWORD` *(required for calls)*
+   - Recommended: `DISCORD_GUILD_ID=<your server's ID>` — hard-binds the bot to
+     that one Discord server (see "Guild binding" below).
+   - Single-port setups: see "Ports" below before starting.
+4. **Start the bot.** Panel startup command:
+   - From the deployment ZIP (prebuilt `dist/` included):
+     `npm install --omit=dev --no-audit --no-fund && sh start.sh`
+   - From a repo checkout (needs the `typescript` devDependency):
+     `npm install --no-audit --no-fund && npm run build && npm start`
+   First install downloads native prebuilds for `linux-x64/arm64`; on the free
+   tier it can take a minute. If the panel runs `npm install` itself, drop the
+   install part of the command.
+5. **In Discord, run `/sip setup`** and complete the wizard: pick the voice
+   channel, the notification text channel, authorised roles, manual answering,
+   ring timeout. Save. (This is also the moment the bot binds itself to that
+   server if `DISCORD_GUILD_ID` was not set.)
+6. **Run `/sip status`** — SIP should read *registered*, state `IDLE`.
+7. **Run diagnostics once** (next section) — especially the inbound test.
+8. **Dial the SIP number.** The bot joins the voice channel ringing, posts the
+   notification, you press **Answer**, and talk both ways.
 
-## 2. SIP account
+## Minimum configuration
 
-Any conventional SIP trunk/extension that offers **UDP or TCP registration
-with G.711** works. Examples documented in RESEARCH.md §5: sipgate UK
-(**note**: their *trunking* product mandates SRTP/TLS — use a plain SIP
-account or another provider), Andrews & Arnold, Telnyx. Generic setup:
+Only four variables are truly required to reach a first call:
 
-- Enable SIP registration for the account/number; note host, username,
-  password, and (if different) auth username / domain.
-- Set registration expiry ≥ 300 s if the panel allows.
-- No port-forwarding config is possible on the provider side; NAT handling
-  (rport + symmetric RTP) is done by this bot.
+| Variable | Required | Notes |
+|---|---|---|
+| `DISCORD_TOKEN` | ✅ | Bot token (developer portal → Bot → Reset if lost) |
+| `SIP_HOST` | ✅ | Provider registrar, e.g. `sip.example.com` |
+| `SIP_USERNAME` | ✅ | Account user (often the phone number) |
+| `SIP_PASSWORD` | ✅ | Account password |
 
-## 3. Files to upload
+Everything else defaults sensibly (`SIP_PORT=5060`, `SIP_TRANSPORT=udp`,
+`SIP_DOMAIN`←host, `SIP_AUTH_USERNAME`←username, `SIP_REGISTER_INTERVAL=300`,
+`SIP_KEEPALIVE_INTERVAL=30`, RTP `10000–10010`, `CONFIG_PATH=./data/config.json`).
+`DISCORD_CLIENT_ID` is needed for automatic slash-command registration;
+`DISCORD_GUILD_ID` is strongly recommended (below). Optional extras are all
+documented in `.env.example`. **Never commit a filled `.env`.**
 
-Upload the project **without** `node_modules/`, `dist/`, `.env`, `data/`,
-`.git/` (the panel's install step rebuilds them). If you zip-upload, keep the
-layout flat in the container root.
+## Guild binding (who may configure the bot)
 
-## 4. Environment variables
+The bot must only be administrable from **one authorised Discord server**:
 
-Set these in the Wispbyte panel's environment-variable editor (preferred) or
-in a `.env` file in the container root (start from `.env.example`):
+- If `DISCORD_GUILD_ID` is set, the bot ignores `/sip` and `/call` everywhere
+  else, no matter who clicks — an administrator of an unrelated server cannot
+  reconfigure (or even probe) your SIP account.
+- If unset, the guild where `/sip setup` is first completed becomes the
+  binding (persisted in `data/config.json`).
+- `DISCORD_OWNER_ID` (your user ID, Discord settings → Advanced → Developer
+  Mode → copy ID) additionally lets that one account administer/control calls
+  in the bound guild without Administrator permission.
 
-| Variable | Value |
+To move the bot to a different server: unset `DISCORD_GUILD_ID`, delete
+`guildId` from `data/config.json` (or re-run `/sip setup` in the new server
+while unbound), restart.
+
+## Ports — operating with a single allocated port
+
+Wispbyte free instances get **one allocated port**, and whether inbound UDP
+is forwarded to it is undocumented (RESEARCH.md §1). Signalling and media
+therefore need a deliberate split — changing signalling to TCP does **not** by
+itself make RTP arrive. Recommended setups, in order:
+
+**Option A — TCP/TLS signalling + RTP on the allocated port (best for 1 port)**
+```
+SIP_TRANSPORT=tcp            # or tls (usually port 5061) — outbound, persistent,
+SIP_LOCAL_PORT=0             #   connection-reused, CRLF keepalives (RFC 5626)
+RTP_PORT_MIN=<allocated>     # media binds the one forwarded port
+RTP_PORT_MAX=<allocated>
+SIP_PUBLIC_ADDRESS=<public-ip-or-host>:<allocated>   # advertised in SDP/Contact
+```
+The bot advertises that `host:port` in SDP, and symmetric RTP fixes the
+destination to wherever RTP actually arrives from. The connection stays open
+for REGISTER refresh, INVITE and BYE — no inbound signalling port needed.
+
+**Option B — UDP signalling on the allocated port**
+```
+SIP_LOCAL_PORT=<allocated>
+RTP_PORT_MIN=<allocated>+1 …
+```
+Only viable if the host forwards a *range* (diag binds endpoints to check).
+If RTP can never arrive inbound, Option A (or a host/provider with TCP
+trunks) is the way. There is deliberately **no single-socket SIP+RTP
+multiplexing** in v1: it is only needed if both must share one UDP port, and
+Option A avoids that constraint entirely.
+
+NAT behaviour in all cases: the bot requests `rport` on REGISTER (provider
+reveals the public mapping), advertises the learned public host in SDP/Contact,
+and uses symmetric RTP. Keepalives: registration refresh at 75% of Expires,
+OPTIONS/CRLF every `SIP_KEEPALIVE_INTERVAL` (default 30 s).
+
+## Diagnostics — PASS / FAIL / WARNING / NOT TESTED
+
+Run on the host (temporarily use as startup command) or via `/sip test`:
+
+```
+npm run diag                              # full report
+npm run diag -- --report                  # + writes diag-report.txt (safe to share)
+npm run diag -- --listen 60               # inbound test: dial during the window
+npm run diag -- --voice-check <GUILD> <CHANNEL>   # live DAVE voice join test
+```
+
+| Check | What PASS actually proves |
 |---|---|
-| `DISCORD_TOKEN` | bot token |
-| `DISCORD_CLIENT_ID` | application ID |
-| `SIP_HOST` / `SIP_PORT` | provider registrar (default 5060) |
-| `SIP_USERNAME` / `SIP_PASSWORD` | account credentials |
-| `SIP_AUTH_USERNAME` | only if different from username |
-| `SIP_DOMAIN` | only if different from host |
-| `SIP_TRANSPORT` | `udp` (try `tcp`, then `tls` if UDP is blocked) |
-| `SIP_OUTBOUND_PROXY` | only if your provider requires one |
-| `SIP_LOCAL_PORT` | port the panel allocates to this instance (see §5) |
-| `RTP_PORT_MIN` / `RTP_PORT_MAX` | media range (see §5) |
-| `SIP_PUBLIC_ADDRESS` | leave empty unless the host gives you a fixed public IP |
-| `LOG_LEVEL` | `info` |
+| Node.js version | Runtime ≥ 22.12 (voice lib requirement) |
+| Available memory | RSS vs container limit (idle target <150 MB) |
+| Event-loop lag | Core not saturated/throttled *right now* |
+| Native Opus / DAVE loading | The exact native modules the bot needs load on this image |
+| Discord authentication | REST login with your token works (401 = bad/reset token) |
+| Discord voice connection | Only with `--voice-check`: real join + DAVE session reached Ready |
+| UDP binds | SIP/RTP ports are bindable on this container |
+| Outbound UDP (STUN) | Egress UDP works; shows the NAT mapping the STUN server sees |
+| Public UDP reachability | **Always NOT TESTED from inside** — outbound success ≠ inbound. Prove with `--listen` + a dial |
+| TCP / TLS connectivity | Provider reachable over TCP; TLS also validates the certificate (issuer/expiry shown) |
+| SIP authentication / registration | A real authenticated REGISTER (through the bot's own UA) accepted, then probe-unregistered |
+| Incoming INVITE / RTP in / RTP out | NOT TESTED until an external call exists (`--listen`, then `/sip status` counters during a call) |
 
-`npm start` expects the compiled `dist/` — the startup command below builds
-it. `CONFIG_PATH` defaults to `./data/config.json` (persists across restarts
-as long as the container filesystem persists, which Wispbyte does).
+The report block at the end (`--report` also saves `diag-report.txt`) is
+sanitised — copy it wholesale when asking for help; it never contains tokens
+or passwords. Callers' numbers are masked in listen-mode output.
 
-Optional: `DISCORD_GUILD_ID` — if set, slash commands register to that guild
-instantly instead of globally (global registration can take up to an hour to
-appear in every server).
+## Troubleshooting by symptom
 
-## 5. Ports & the one-port question (read this)
+| Symptom in console/Discord | Likely class | First check |
+|---|---|---|
+| `SIP registration failed: 403/401` | Credentials | `SIP_AUTH_USERNAME`/`SIP_DOMAIN` vs portal; auth user is often the number |
+| Registration OK but dialling does nothing; `--listen` sees no INVITE | Inbound UDP blocked | Switch to Option A above; retry `--listen` |
+| Call arrives, Discord hears nothing; log: `No RTP packets received…` | RTP destination/NAT | SDP advertised address (private IP warning in log); bind RTP to allocated port; `SIP_PUBLIC_ADDRESS` |
+| Caller hears nothing; Discord fine | Discord→SIP path | `/call` mute state; `rtp.packetsSent` in `/sip status`; speakers picking up mic |
+| `Codec negotiation` / 488 in log | SDP | Provider offer without G.711; enable PCMA/PCMU on the trunk |
+| Voice join fails / `4017` / DAVE | Encryption/module | `npm run diag` DAVE + Node lines; `--voice-check` |
+| Audio glitches, event-loop WARNING | CPU throttling | One call at a time (enforced); no other tenants' work in container; check `runtime.cpuUserSec` growth in `/sip status` |
+| RSS climbs across calls | Resource leak | Report it with `/sip status` metrics + diag report (should not happen; teardown is idempotent) |
+| Bot silent in a *different* server | Guild binding | Working as designed — configure from the bound guild or set `DISCORD_GUILD_ID` |
 
-Wispbyte free instances get **one allocated port**; whether inbound UDP is
-forwarded to it is **not documented** and could not be verified from public
-sources (RESEARCH.md §1). Practical setup:
+## Discord bot creation (one-time)
 
-1. Set `SIP_LOCAL_PORT` to the panel-allocated port.
-2. Leave `RTP_PORT_MIN/MAX` as a small range beginning at that port if the
-   panel allows adjacent binds — the diagnostic (`npm run diag`) tests
-   whether they bind.
-3. Run the diagnostic (next section) **before** judging anything.
+Developer portal → application → Bot: copy token + Application ID; no
+privileged intents needed. Invite URL scopes: `bot`, `applications.commands`.
+Permissions: View Channels, Connect, Speak, Send Messages, Embed Links,
+Use Slash Commands. Create the voice + text channels before `/sip setup`.
 
-How audio reaches us behind NAT: we register with `rport` (the provider
-tells us our public endpoint), advertise STUN-learned/public addresses, and
-use **symmetric RTP** — replies go to wherever RTP actually arrives from.
-If the host blocks *inbound* UDP entirely, no SIP client on it can receive
-calls over UDP; the fallbacks, in order, are: `SIP_TRANSPORT=tcp` or `tls`
-(TCP connections are outbound-initiated and usually traverse), a provider
-offering SIP-over-WebSocket trunks, or moving hosts. `npm run diag` tells
-you which situation you are in (outbound checks) but inbound reachability
-can only be proven by dialling the number — see MILESTONES.md M0.
+## SIP account (one-time)
 
-## 6. Startup command
-
-Panel startup command:
-
-```
-npm install --no-audit --no-fund && npm run build && npm start
-```
-
-First run the diagnostic instead of the bot:
-
-```
-npm install --no-audit --no-fund && npm run build && npm run diag
-```
-
-Expected healthy output includes `OK` for Node ≥ 22.12, Opus, DAVE,
-UDP binds, DNS, and (for `tcp`/`tls` modes) the SIP connect check.
-The `INBOUND` line will read `UNKN` — that is expected; dial the number to
-confirm.
-
-Notes:
-
-- `@discordjs/opus` and `@snazzah/davey` ship prebuilt binaries for
-  linux-x64 (glibc + musl) and arm64. If the image's glibc/ABI matches none,
-  `npm install` or the diag Opus check will fail loudly — that is a host
-  compatibility blocker to report, not something to paper over.
-- If the panel runs `npm install` itself before your startup command, the
-  double install is harmless but slow; adjust the startup command to just
-  `npm run build && npm start` in that case.
-
-## 7. First-run checklist in Discord
-
-1. `/sip setup` — wizard: pick voice channel, text channel, authorised roles,
-   manual answering (recommended first), ring timeout. Save.
-2. `/sip status` — SIP should read registered; state `IDLE`.
-3. `/sip test` — in-Discord view of the same diagnostics.
-4. Dial the SIP number from a phone/another account:
-   bot joins the voice channel (ringing), notification appears;
-   press **Answer**; talk both ways — Discord users and the caller should
-   hear each other simultaneously. **Hang up** from either side.
+Any provider offering plain UDP/TCP registration with G.711 works (examples
+and the sipgate-trunking SRTP caveat: RESEARCH.md §5). Enable registration,
+note host/username/password (+auth username/domain if different), set expiry
+≥300 s if the panel allows.
 
 ## Local development (outside Wispbyte)
 
 ```
 npm install
-cp .env.example .env   # fill in; never commit .env
-npm test               # unit + fake-provider loopback tests (no live accounts needed)
-npm run diag           # capability probes on this machine
+cp .env.example .env
+npm test                    # 70+ automated tests, no live accounts needed
+npm run diag                # capability report on this machine
+npm run package:deploy      # build discord-sip-bridge-deploy.zip
 npm run build && npm start
 ```

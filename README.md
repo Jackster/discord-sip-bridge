@@ -20,12 +20,22 @@ and *blocked*. Nothing is claimed working live until it has been tested live.
 npm install
 cp .env.example .env   # fill in; never commit .env
 npm run build
-npm run diag           # network/SIP/Discord capability diagnostics
+npm run diag           # PASS/FAIL/WARNING/NOT TESTED capability report
 npm start
 ```
 
-Deploying to Wispbyte: see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+Deploying to Wispbyte: see [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the
+exact 8-step workflow (minimum config is just `DISCORD_TOKEN`, `SIP_HOST`,
+`SIP_USERNAME`, `SIP_PASSWORD`). A ready-to-upload bundle (compiled JS,
+production lockfile, no dev deps/tests/Git) is built with:
+
+```bash
+npm run package:deploy   # -> discord-sip-bridge-deploy.zip
+```
+
 Architecture and dependency rationale: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+SIP RFC review: [`docs/SIP-REVIEW.md`](docs/SIP-REVIEW.md). Opus native-vs-WASM
+benchmark: [`docs/OPUS-BENCHMARK.md`](docs/OPUS-BENCHMARK.md).
 
 ## Usage
 
