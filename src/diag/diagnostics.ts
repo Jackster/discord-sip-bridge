@@ -145,13 +145,15 @@ export async function runDiagnostics(env: EnvConfig, opts: DiagnosticsOptions = 
       critical: false,
       how: 'Set SIP_HOST / SIP_USERNAME / SIP_PASSWORD in .env (see .env.example), restart, re-run diagnostics.',
     });
+    const stun = await probeStun(env.stunServer);
+    stunMapping = stun.mapping;
     checks.push({
       name: 'Outbound UDP (STUN)',
-      status: 'NOT TESTED',
-      detail: 'Skipped (no SIP target configured)',
+      status: stun.status,
+      detail: stun.detail,
       critical: false,
     });
-    checks.push(publicReachabilityCheck(null));
+    checks.push(publicReachabilityCheck(stunMapping));
   }
 
   // --- SIP auth + registration (live probe through the real UA) -------------------
