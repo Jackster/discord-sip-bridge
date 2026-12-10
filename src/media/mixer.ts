@@ -115,7 +115,7 @@ export class AudioMixer {
 
   /** Mix the next frame: always exactly 960 samples. */
   pull(): Int16Array {
-    const out = new Int16Array(FRAME_SAMPLES_48K);
+    const sums = new Float64Array(FRAME_SAMPLES_48K);
     const active: string[] = [];
 
     for (const [userId, q] of this.inputs) {
@@ -127,10 +127,15 @@ export class AudioMixer {
       for (let i = 0; i < frame.length; i += 1) {
         const s = frame[i] as number;
         if (s !== 0) nonSilent = true;
-        const mixed = (out[i] as number) + s * this.gain;
-        out[i] = mixed > 32767 ? 32767 : mixed < -32768 ? -32768 : Math.round(mixed);
+        sums[i] = (sums[i] as number) + s * this.gain;
       }
       if (nonSilent) active.push(userId);
+    }
+
+    const out = new Int16Array(FRAME_SAMPLES_48K);
+    for (let i = 0; i < FRAME_SAMPLES_48K; i += 1) {
+      const mixed = sums[i] as number;
+      out[i] = mixed > 32767 ? 32767 : mixed < -32768 ? -32768 : Math.round(mixed);
     }
 
     this.lastActive = active;
