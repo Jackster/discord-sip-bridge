@@ -166,7 +166,8 @@ export class AudioBridge {
       if (this.deps.isIgnoredUser(userId)) return;
       let stream;
       try {
-        stream = receiver.subscribe(userId, { mode: 'opus' });
+        // @discordjs/voice 0.19+: subscriptions always yield Opus packets (DAVE-decrypted).
+        stream = receiver.subscribe(userId);
       } catch (err) {
         logger.debug(`Failed to subscribe to Discord user ${userId}: ${(err as Error).message}`);
         return;

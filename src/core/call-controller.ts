@@ -68,10 +68,11 @@ export class CallController {
   private leaveTimer: NodeJS.Timeout | null = null;
   private ending = false;
   private shuttingDown = false;
-  private readonly notifier = new CallNotifier();
+  private readonly notifier: CallNotifier;
 
   constructor(deps: ControllerDeps) {
     this.deps = deps;
+    this.notifier = new CallNotifier(deps.logger);
   }
 
   get currentState(): CallState {
