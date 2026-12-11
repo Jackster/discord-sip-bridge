@@ -11,11 +11,17 @@ Discord builders 10 · guild-binding 6 · core/config/controller 8 · bridge/opu
 `npm run build` succeeds; `npm run diag` (v2) runs end-to-end locally and from a
 **simulated production install** of the deployment ZIP in a clean temp dir
 (32 packages, WASM Opus PASS, DAVE PASS, deploy-lockfile audit **0 vulnerabilities**).
-First live Wispbyte boot (2026-12-11): Node 22.23.4 image selected correctly and
-`npm install --omit=dev` succeeded on the real host (32 packages, ~10 s); boot then
-failed only because the ZIP had been unarchived into a subfolder
-(`Cannot find module '/home/container/dist/index.js'`) — `start.sh` is now
-self-locating (verified in simulated nested layout) and the guide documents the fix.
+First live Wispbyte boots (2026-12-11): Node 22.23.4 ✓, production install ✓
+(32 pkgs), GitHub clone+pull ✓, Discord connected (RingRing) + commands registered ✓,
+diag on-host: RSS 47 MB (cgroup limit 589 MB), WASM Opus ✓, DAVE loads ✓,
+Discord REST auth ✓, UDP binds ✓, DNS ✓, **outbound UDP works (STUN PASS)**.
+Two live traps found & fixed: (1) ZIP unarchived into a subfolder →
+`start.sh` is now self-locating (simulation-verified); (2) the image's global
+`tsc` is TS6+ and rejects `moduleResolution: node` → `start.sh` now always builds
+with the pinned local TypeScript 5.9.3. **Open:** SIP registration to
+sipgate.co.uk — UDP 5060 times out despite working outbound UDP; `tcp`+5061 got
+ECONNRESET (5061 is TLS-only at sipgate — wrong pairing). Next tests: `tls`+5061
+(or `tcp`+5060); if trunking, media may additionally require SRTP (known v1 limit).
 
 **Nothing below is marked Real against live Discord/SIP/Wispbyte** — no accounts
 were available in the build environment, and mocked tests are not proof of live

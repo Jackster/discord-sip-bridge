@@ -176,6 +176,8 @@ or passwords. Callers' numbers are masked in listen-mode output.
 | RSS climbs across calls | Resource leak | Report it with `/sip status` metrics + diag report (should not happen; teardown is idempotent) |
 | Bot silent in a *different* server | Guild binding | Working as designed — configure from the bound guild or set `DISCORD_GUILD_ID` |
 | `Cannot find module '/home/container/dist/index.js'` at boot | ZIP unarchived into a subfolder | Move the folder's contents (`dist/`, `package.json`, `start.sh`, …) into the server root, **or** just restart — current `start.sh` auto-detects `discord-sip-bridge/dist/` and starts from there (it also runs `npm install` if `node_modules` is missing next to `dist/`) |
+| `Option 'moduleResolution=node10' has been removed` (TS error at first clone boot) | Image's global `tsc` is a newer TypeScript than the project's pinned 5.9.3 | Fixed: `start.sh` now always builds with the local pinned compiler (runs a full `npm install` if it's missing). Don't build with a bare global `tsc` |
+| `SIP REGISTER timed out` / `read ECONNRESET` on TCP | Transport/port mismatch (e.g. `tcp` to a TLS port like sipgate 5061 → plaintext reset) | Pair correctly: `tls` + 5061, or `tcp`/`udp` + 5060. Diag's TLS check shows cert validity; try each pairing and watch for `SIP registration successful` |
 
 ## Discord bot creation (one-time)
 
