@@ -56,7 +56,12 @@ export class AudioBridge {
   /** Created asynchronously in startRinging() (WASM init); null until then. */
   private codec: OpusCodec | null = null;
   private readonly mixer = new AudioMixer();
-  private readonly jitter = new JitterBuffer();
+  // Capacity 12 (240ms) instead of the 5-packet default: on a 35%-CPU container
+  // the 20ms tick drifts late vs the RTP arrival rate, saturating a small
+  // buffer and converting drift into packet loss (live: ~27% jitter loss at
+  // capacity 5, depth pinned at 4-5). Excess beyond 10 is discarded per tick
+  // in pushSipAudioToDiscord() so latency stays bounded.
+  private readonly jitter = new JitterBuffer({ capacity: 12 });
   private readonly output = new PassThrough();
   private readonly player = createAudioPlayer();
   /** The single continuous output resource (replayed if the player idles). */
@@ -367,6 +372,9 @@ export class AudioBridge {
     const session = this.deps.sip.session();
     let samples48 = silenceFrame48();
     if (session && !this.mutedCaller) {
+      // Resync if tick drift let the buffer saturate: discard oldest excess
+      // (audible as a tiny skip) rather than letting depth/latency run away.
+      while (this.jitter.depth() > 10) this.jitter.pull();
       const payload = this.jitter.pull();
       if (payload && payload.length > 0) {
         const decoded = decodeG711(payload, session.codec);
