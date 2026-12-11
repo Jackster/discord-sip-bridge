@@ -1145,7 +1145,9 @@ test('RTP rollover: seq wraps 65534,65535,0 and timestamp wraps modulo 2^32', as
     await waitFor(() => provider.rtpPackets.filter((p) => (p[1] & 0x7f) === 8).length >= 3, '3 rollover RTP packets');
     const pkts = provider.rtpPackets.filter((p) => (p[1] & 0x7f) === 8).slice(0, 3);
     assert.deepEqual(pkts.map((p) => p.readUInt16BE(2)), [65534, 65535, 0]);
-    assert.deepEqual(pkts.map((p) => p.readUInt32BE(4)), [0xfffffff0, 4, 24]);
+    // M9: timestamp advances by the negotiated RTP CLOCK (160 per 20ms @8kHz),
+    // not by payload byte length (previously +20 for this 20-byte dummy).
+    assert.deepEqual(pkts.map((p) => p.readUInt32BE(4)), [0xfffffff0, 144, 304]);
     await endByProvider(provider, rec, callId);
   } finally {
     await ua.stop().catch(() => undefined);

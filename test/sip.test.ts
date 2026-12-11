@@ -261,7 +261,7 @@ test('sdp: parse offer with telephone-event', () => {
   assert.equal(session.telephoneEventPt, 101);
   assert.deepEqual(session.codecs, [
     { payloadType: 8, name: 'PCMA', clockRate: 8000, channels: 1 },
-    { payloadType: 101, name: 'TELEPHONE-EVENT', clockRate: 8000, channels: 1 },
+    { payloadType: 101, name: 'TELEPHONE-EVENT', clockRate: 8000, channels: 1, fmtp: '0-16' },
   ]);
 });
 
@@ -316,8 +316,14 @@ test('sdp: buildSdpAnswer PCMA with telephone-event parses back', () => {
   assert.equal(parsed.connectionAddress, '127.0.0.1');
   assert.deepEqual(selectCodec(parsed), {
     codec: 'PCMA',
+    codecName: 'PCMA',
     payloadType: 8,
     telephoneEventPt: 101,
+    sampleRate: 8000,
+    rtpClockRate: 8000,
+    channels: 1,
+    fmtp: null,
+    proto: 'RTP/AVP',
   });
 });
 
@@ -354,8 +360,14 @@ test('sdp: selectCodec prefers PCMA, uses offered payload types, falls back to P
   const both = parseSdp(OFFER_SDP);
   assert.deepEqual(selectCodec(both), {
     codec: 'PCMA',
+    codecName: 'PCMA',
     payloadType: 8,
     telephoneEventPt: 101,
+    sampleRate: 8000,
+    rtpClockRate: 8000,
+    channels: 1,
+    fmtp: null,
+    proto: 'RTP/AVP',
   });
 
   const dynamic = parseSdp([
@@ -372,8 +384,14 @@ test('sdp: selectCodec prefers PCMA, uses offered payload types, falls back to P
   ].join('\r\n'));
   assert.deepEqual(selectCodec(dynamic), {
     codec: 'PCMA',
+    codecName: 'PCMA',
     payloadType: 97,
     telephoneEventPt: 102,
+    sampleRate: 8000,
+    rtpClockRate: 8000,
+    channels: 1,
+    fmtp: null,
+    proto: 'RTP/AVP',
   });
 
   const pcmuOnly = parseSdp([
@@ -387,8 +405,14 @@ test('sdp: selectCodec prefers PCMA, uses offered payload types, falls back to P
   ].join('\r\n'));
   assert.deepEqual(selectCodec(pcmuOnly), {
     codec: 'PCMU',
+    codecName: 'PCMU',
     payloadType: 0,
     telephoneEventPt: null,
+    sampleRate: 8000,
+    rtpClockRate: 8000,
+    channels: 1,
+    fmtp: null,
+    proto: 'RTP/AVP',
   });
 
   assert.equal(selectCodec(parseSdp('v=0\r\nm=audio 9 RTP/AVP 111\r\na=rtpmap:111 OPUS/48000/2\r\n')), null);

@@ -29,7 +29,7 @@ import {
   selectQop,
   type DigestChallenge,
 } from './digest';
-import { buildSdpAnswer, parseSdp, selectCodec } from './sdp';
+import { buildSdpAnswerForCodec, parseSdp, selectCodec, type SdpCodecName } from './sdp';
 
 export interface SipLogger {
   info(msg: string, ...a: unknown[]): void;
@@ -58,6 +58,13 @@ export interface SipUaOptions {
   log?: SipLogger;
   /** RFC 5626 CRLF keepalive interval in seconds (default 30 when undefined). */
   keepAliveIntervalSeconds?: number;
+  /**
+   * Codec negotiation preference, most preferred first, from
+   * ['OPUS','G722','PCMA','PCMU']. Defaults to the M9 order
+   * (OPUS > G722 > PCMA > PCMU) when undefined. Only codecs present in the
+   * remote SDP AND implemented locally can ever be selected.
+   */
+  codecPreference?: string[];
 }
 
 export interface IncomingCallHandle {
@@ -68,9 +75,17 @@ export interface IncomingCallHandle {
 }
 
 export interface ActiveSessionInfo {
-  codec: 'PCMU' | 'PCMA';
+  /** Back-compat: same value as codecName. */
+  codec: SdpCodecName;
+  codecName: SdpCodecName;
   payloadType: number;
   telephoneEventPt: number | null;
+  /** PCM sample rate of decoded/encoded audio (8000 G.711, 16000 G.722, 48000 Opus). */
+  sampleRate: number;
+  /** RTP timestamp clock rate in Hz. */
+  rtpClockRate: number;
+  /** Wire channel count negotiated for this session. */
+  channels: number;
   localRtpPort: number;
   remoteRtpAddress: string;
   remoteRtpPort: number;
@@ -243,7 +258,13 @@ interface CallContext {
   retransmitTimer: NodeJS.Timeout | null;
   retransmitCount: number;
   // Media (set on accept)
-  codec: 'PCMU' | 'PCMA';
+  codec: SdpCodecName;
+  codecName: SdpCodecName;
+  sampleRate: number;
+  rtpClockRate: number;
+  channels: number;
+  /** RTP timestamp increment per 20ms outgoing frame (clockRate * 0.02). */
+  frameTsIncrement: number;
   payloadType: number;
   telephoneEventPt: number | null;
   localRtpPort: number;
@@ -1313,6 +1334,11 @@ export class SipUa extends EventEmitter {
       retransmitTimer: null,
       retransmitCount: 0,
       codec: 'PCMA',
+      codecName: 'PCMA',
+      sampleRate: 8000,
+      rtpClockRate: 8000,
+      channels: 1,
+      frameTsIncrement: 160,
       payloadType: 8,
       telephoneEventPt: null,
       localRtpPort: 0,
@@ -1374,7 +1400,7 @@ export class SipUa extends EventEmitter {
     ctx.state = 'accepting';
 
     const sdp = parseSdp(ctx.inviteMsg.body ?? '');
-    const selected = selectCodec(sdp);
+    const selected = selectCodec(sdp, this.opts.codecPreference);
     if (!selected) {
       const raw = this.buildResponseForCtx(ctx, 488, reasonPhrase(488), {
         'User-Agent': this.userAgent,
@@ -1383,7 +1409,7 @@ export class SipUa extends EventEmitter {
       ctx.endedEmitted = true;
       if (this.call === ctx) this.call = null;
       this.sendToRemote(raw, ctx.inviteRemote);
-      this.safeLog('info', `[sip] INVITE rejected 488 (no G.711 codec) call-id=${ctx.callId}`);
+      this.safeLog('info', `[sip] INVITE rejected 488 (no mutually supported codec) call-id=${ctx.callId}`);
       return;
     }
 
@@ -1415,6 +1441,13 @@ export class SipUa extends EventEmitter {
     }
 
     ctx.codec = selected.codec;
+    ctx.codecName = selected.codecName;
+    ctx.sampleRate = selected.sampleRate;
+    ctx.rtpClockRate = selected.rtpClockRate;
+    ctx.channels = selected.channels;
+    // Outgoing frames are always 20ms; timestamp advance derives from the
+    // negotiated RTP CLOCK, never payload byte length (M9 C1).
+    ctx.frameTsIncrement = Math.round(selected.rtpClockRate * 0.02);
     ctx.payloadType = selected.payloadType;
     ctx.telephoneEventPt = selected.telephoneEventPt;
     ctx.localRtpPort = localPort;
@@ -1428,7 +1461,7 @@ export class SipUa extends EventEmitter {
     }
     this.safeLog(
       'info',
-      `[sip] call media negotiated: codec=${selected.codec} pt=${selected.payloadType} proto=${sdp.audioProto ?? 'RTP/AVP'} remote=${sdp.connectionAddress ?? '?'}:${sdp.audioPort ?? '?'} localRtp:${localPort}`,
+      `[sip] call media negotiated: codec=${selected.codecName} pt=${selected.payloadType} proto=${sdp.audioProto ?? 'RTP/AVP'} sampleRate=${selected.sampleRate} clock=${selected.rtpClockRate} channels=${selected.channels} remote=${sdp.connectionAddress ?? '?'}:${sdp.audioPort ?? '?'} localRtp:${localPort}`,
     );
     if (sdp.audioProto && /SAVP/i.test(sdp.audioProto)) {
       this.safeLog(
@@ -1447,12 +1480,14 @@ export class SipUa extends EventEmitter {
     // (session().localRtpPort still reports the bound port).
     const pubParsed = this.opts.publicAddress ? parseHostPortValue(this.opts.publicAddress) : null;
     const advertisedPort = pubParsed && pubParsed.port !== null ? pubParsed.port : localPort;
-    const answerSdp = buildSdpAnswer({
+    const answerSdp = buildSdpAnswerForCodec({
       localAddress: rtpHost,
       localPort: advertisedPort,
-      codec: selected.codec,
-      telephoneEventPt: selected.telephoneEventPt,
+      codecName: selected.codecName,
       payloadType: selected.payloadType,
+      telephoneEventPt: selected.telephoneEventPt,
+      channels: selected.channels,
+      fmtp: selected.codecName === 'OPUS' ? (selected.fmtp ?? 'useinbandfec=1') : undefined,
     });
 
     const okHeaders: Record<string, string | string[]> = {
@@ -1696,8 +1731,12 @@ export class SipUa extends EventEmitter {
     const learned = ctx.learnedRemote;
     return {
       codec: ctx.codec,
+      codecName: ctx.codecName,
       payloadType: ctx.payloadType,
       telephoneEventPt: ctx.telephoneEventPt,
+      sampleRate: ctx.sampleRate,
+      rtpClockRate: ctx.rtpClockRate,
+      channels: ctx.channels,
       localRtpPort: ctx.localRtpPort,
       remoteRtpAddress: learned ? learned.address : ctx.remoteRtpAddress ?? '',
       remoteRtpPort: learned ? learned.port : ctx.remoteRtpPort ?? 0,
@@ -1745,10 +1784,11 @@ export class SipUa extends EventEmitter {
     if (!ctx || !payload || payload.length === 0) return;
     const header = this.buildRtpHeader(ctx, ctx.payloadType, ctx.rtpSeq, ctx.rtpTimestamp, false);
     const pkt = Buffer.concat([header, payload]);
-    // Advance shared counters: seq per packet, timestamp by sample count
-    // (160 for a 20ms G.711 frame, which is the expected payload size).
+    // Advance shared counters: seq per packet; timestamp by the negotiated
+    // RTP CLOCK for a 20ms frame (160 @ 8kHz G.711/G.722, 960 @ 48kHz Opus) —
+    // never by payload byte length (M9 C1; byte length ≠ duration for Opus).
     ctx.rtpSeq = (ctx.rtpSeq + 1) & 0xffff;
-    ctx.rtpTimestamp = (ctx.rtpTimestamp + payload.length) >>> 0;
+    ctx.rtpTimestamp = (ctx.rtpTimestamp + (ctx.frameTsIncrement || payload.length)) >>> 0;
     this.sendRtpRaw(pkt, ctx);
   }
 
@@ -1782,19 +1822,22 @@ export class SipUa extends EventEmitter {
     const baseSeq = ctx.rtpSeq;
     const baseTs = ctx.rtpTimestamp;
     // Reserve sequence/timestamp space up-front so concurrent audio frames
-    // cannot collide with the DTMF packets.
+    // cannot collide with the DTMF packets. Durations/advance use the audio
+    // clock increment (160 @ 8kHz clocks, 960 @ 48kHz Opus) — RFC 4733
+    // durations are in RTP timestamp units of the session clock.
+    const tsStep = ctx.frameTsIncrement || 160;
     ctx.rtpSeq = (baseSeq + 3) & 0xffff;
-    ctx.rtpTimestamp = (baseTs + 160) >>> 0;
+    ctx.rtpTimestamp = (baseTs + tsStep) >>> 0;
 
     const stillValid = (): boolean => this.sessionCtx() === ctx;
 
     this.sendRtpRaw(this.buildDtmfPacket(ctx, code, baseSeq, baseTs, 0, false), ctx);
     await delay(20);
     if (!stillValid()) return false;
-    this.sendRtpRaw(this.buildDtmfPacket(ctx, code, (baseSeq + 1) & 0xffff, baseTs, 160, false), ctx);
+    this.sendRtpRaw(this.buildDtmfPacket(ctx, code, (baseSeq + 1) & 0xffff, baseTs, tsStep, false), ctx);
     await delay(20);
     if (!stillValid()) return false;
-    this.sendRtpRaw(this.buildDtmfPacket(ctx, code, (baseSeq + 2) & 0xffff, baseTs, 160, true), ctx);
+    this.sendRtpRaw(this.buildDtmfPacket(ctx, code, (baseSeq + 2) & 0xffff, baseTs, tsStep, true), ctx);
     return true;
   }
 

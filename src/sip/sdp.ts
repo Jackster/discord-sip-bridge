@@ -1,11 +1,18 @@
-/** Minimal SDP parsing / generation for G.711 audio sessions. */
+/** SDP parsing / generation for SIP audio sessions (G.711, G.722, Opus). */
 import { randomBytes } from 'crypto';
+
+export type SdpCodecName = 'PCMU' | 'PCMA' | 'G722' | 'OPUS';
+
+/** M9 default negotiation preference (most preferred first). */
+export const DEFAULT_CODEC_PREFERENCE: SdpCodecName[] = ['OPUS', 'G722', 'PCMA', 'PCMU'];
 
 export interface SdpCodec {
   payloadType: number;
   name: string;
   clockRate: number;
   channels: number;
+  /** Raw fmtp parameter string (without the leading `fmtp:<pt>`), if present. */
+  fmtp?: string;
 }
 
 export interface SdpSession {
@@ -112,6 +119,7 @@ export function parseSdp(body: string): SdpSession {
         if (m) {
           const pt = parseInt(m[1], 10);
           const codec = ensureCodec(pt);
+          codec.fmtp = m[2].trim();
           if (codec.name.toUpperCase() === 'TELEPHONE-EVENT') {
             session.telephoneEventPt = pt;
           }
@@ -155,8 +163,24 @@ function sessionIds(): { id: string; version: string } {
   return { id, version };
 }
 
-export function buildSdpAnswer(p: BuildSdpParams): string {
-  const pt = p.payloadType ?? (p.codec === 'PCMA' ? 8 : 0);
+export interface BuildSdpAnswerForCodecParams {
+  localAddress: string;
+  localPort: number;
+  codecName: SdpCodecName;
+  payloadType: number;
+  telephoneEventPt?: number | null;
+  /** Wire channels for OPUS (default 2); ignored for narrowband codecs. */
+  channels?: number;
+  /** Explicit fmtp parameter string for OPUS; defaults to `useinbandfec=1`. */
+  fmtp?: string | null;
+}
+
+/**
+ * Generalised SDP answer for any supported codec. Always answers plain
+ * RTP/AVP (never advertises a codec/transport we cannot actually send).
+ * G.711 output is byte-identical to the legacy buildSdpAnswer below.
+ */
+export function buildSdpAnswerForCodec(p: BuildSdpAnswerForCodecParams): string {
   const { id, version } = sessionIds();
   const lines: string[] = [
     'v=0',
@@ -165,18 +189,45 @@ export function buildSdpAnswer(p: BuildSdpParams): string {
     `c=IN IP4 ${p.localAddress}`,
     't=0 0',
   ];
-  const pts = [pt];
-  if (p.telephoneEventPt !== null && p.telephoneEventPt !== undefined) {
-    pts.push(p.telephoneEventPt);
-  }
+  const pts = [p.payloadType];
+  const hasTe = p.telephoneEventPt !== null && p.telephoneEventPt !== undefined;
+  if (hasTe) pts.push(p.telephoneEventPt as number);
   lines.push(`m=audio ${p.localPort} RTP/AVP ${pts.join(' ')}`);
-  lines.push(`a=rtpmap:${pt} ${p.codec}/8000/1`);
-  if (p.telephoneEventPt !== null && p.telephoneEventPt !== undefined) {
+  switch (p.codecName) {
+    case 'PCMA':
+      lines.push(`a=rtpmap:${p.payloadType} PCMA/8000/1`);
+      break;
+    case 'PCMU':
+      lines.push(`a=rtpmap:${p.payloadType} PCMU/8000/1`);
+      break;
+    case 'G722':
+      lines.push(`a=rtpmap:${p.payloadType} G722/8000`);
+      break;
+    case 'OPUS': {
+      const ch = p.channels && p.channels > 0 ? p.channels : 2;
+      lines.push(`a=rtpmap:${p.payloadType} opus/48000/${ch}`);
+      lines.push(`a=fmtp:${p.payloadType} ${p.fmtp && p.fmtp.length > 0 ? p.fmtp : 'useinbandfec=1'}`);
+      break;
+    }
+  }
+  if (hasTe) {
     lines.push(`a=rtpmap:${p.telephoneEventPt} telephone-event/8000`);
   }
   lines.push('a=ptime:20');
   lines.push('a=sendrecv');
   return `${lines.join('\r\n')}\r\n`;
+}
+
+export function buildSdpAnswer(p: BuildSdpParams): string {
+  const pt = p.payloadType ?? (p.codec === 'PCMA' ? 8 : 0);
+  return buildSdpAnswerForCodec({
+    localAddress: p.localAddress,
+    localPort: p.localPort,
+    codecName: p.codec,
+    payloadType: pt,
+    telephoneEventPt: p.telephoneEventPt,
+    channels: 1,
+  });
 }
 
 export function buildSdpOffer(p: BuildSdpParams): string {
@@ -203,12 +254,47 @@ export function buildSdpOffer(p: BuildSdpParams): string {
 }
 
 export interface SelectedCodec {
-  codec: 'PCMU' | 'PCMA';
+  /** Back-compat alias of codecName for G.711; same value for all codecs. */
+  codec: SdpCodecName;
+  codecName: SdpCodecName;
   payloadType: number;
   telephoneEventPt: number | null;
+  /** PCM sample rate of the decoded/encoded audio. */
+  sampleRate: number;
+  /** RTP timestamp clock rate (Hz). */
+  rtpClockRate: number;
+  /** Wire channel count from the offer (1 unless negotiated otherwise). */
+  channels: number;
+  /** Offered fmtp parameters for this payload type, if any. */
+  fmtp: string | null;
+  /** Offered SDP transport proto (e.g. RTP/AVP, RTP/SAVP). */
+  proto: string | null;
 }
 
-export function selectCodec(session: SdpSession): SelectedCodec | null {
+const SAMPLE_RATE_BY_CODEC: Record<SdpCodecName, number> = {
+  PCMU: 8000,
+  PCMA: 8000,
+  G722: 16000,
+  OPUS: 48000,
+};
+
+const CLOCK_RATE_BY_CODEC: Record<SdpCodecName, number> = {
+  PCMU: 8000,
+  PCMA: 8000,
+  G722: 8000,
+  OPUS: 48000,
+};
+
+/**
+ * Pick the first mutually-supported codec in `preference` order.
+ * Default preference preserves the original G.711-only behaviour
+ * (PCMA before PCMU) so existing callers/tests are unaffected; the UA
+ * passes DEFAULT_CODEC_PREFERENCE (or the operator-configured list).
+ */
+export function selectCodec(
+  session: SdpSession,
+  preference: string[] = ['PCMA', 'PCMU'],
+): SelectedCodec | null {
   let telephoneEventPt = session.telephoneEventPt;
   if (telephoneEventPt === null) {
     for (const c of session.codecs) {
@@ -218,16 +304,23 @@ export function selectCodec(session: SdpSession): SelectedCodec | null {
       }
     }
   }
-  const eligible = (name: string): SdpCodec | undefined =>
-    session.codecs.find((c) => c.name.toUpperCase() === name);
-
-  const pcma = eligible('PCMA');
-  if (pcma) {
-    return { codec: 'PCMA', payloadType: pcma.payloadType, telephoneEventPt };
-  }
-  const pcmu = eligible('PCMU');
-  if (pcmu) {
-    return { codec: 'PCMU', payloadType: pcmu.payloadType, telephoneEventPt };
+  for (const rawName of preference) {
+    const name = rawName.toUpperCase() as SdpCodecName;
+    if (!(name in SAMPLE_RATE_BY_CODEC)) continue;
+    const offered = session.codecs.find((c) => c.name.toUpperCase() === name);
+    if (!offered) continue;
+    const clockRate = offered.clockRate > 0 ? offered.clockRate : CLOCK_RATE_BY_CODEC[name];
+    return {
+      codec: name,
+      codecName: name,
+      payloadType: offered.payloadType,
+      telephoneEventPt,
+      sampleRate: SAMPLE_RATE_BY_CODEC[name],
+      rtpClockRate: clockRate,
+      channels: offered.channels > 0 ? offered.channels : 1,
+      fmtp: offered.fmtp ?? null,
+      proto: session.audioProto,
+    };
   }
   return null;
 }
