@@ -90,20 +90,29 @@ export class AudioBridge {
     const { connection } = this.deps;
     this.player.on('error', (err) => this.deps.logger.warn(`Discord audio player error: ${err.message}`));
     this.player.on(AudioPlayerStatus.Idle, () => {
-      if (this.mode === 'stopped' || !this.resource) return;
-      // Our output stream is continuous, so Idle means playback stalled
-      // (e.g. initial underrun before the first frames). Re-playing the same
-      // resource resumes the stream instead of leaving Discord silent while
-      // the tick keeps pushing frames into the void.
-      this.deps.logger.warn('Discord audio player went idle during call — restarting playback');
+      if (this.mode === 'stopped') return;
+      // @discordjs/voice ends a stream resource PERMANENTLY once it has burned
+      // through its silence-padding frames during a >~100ms data gap (routine
+      // on a throttled CPU): the same resource can never be played again
+      // ("Cannot play a resource that has already ended"). The underlying
+      // PassThrough is still alive, so wrap it in a FRESH resource instead.
+      this.deps.logger.warn('Discord audio player went idle during call — recreating output resource');
       try {
-        this.player.play(this.resource);
+        const fresh = createAudioResource(this.output, { inputType: StreamType.Opus });
+        this.resource = fresh;
+        this.primeOutput();
+        this.player.play(fresh);
       } catch (err) {
         this.deps.logger.warn(`Discord audio player restart failed: ${(err as Error).message}`);
       }
     });
     const resource = createAudioResource(this.output, { inputType: StreamType.Opus });
     this.resource = resource;
+    // Prime a cushion BEFORE play: the player polls the stream every 20ms and
+    // treats an empty buffer as end-of-stream padding burn-down (see above).
+    // ~10 frames (200ms) of headroom absorbs tick/player phase skew and
+    // event-loop stalls without touching steady-state latency materially.
+    this.primeOutput();
     connection.subscribe(this.player);
     this.player.play(resource);
     this.wireReceiver();
@@ -296,6 +305,14 @@ export class AudioBridge {
       }
     } catch (err) {
       this.deps.logger.warn(`Audio bridge tick error: ${(err as Error).message}`);
+    }
+  }
+
+  /** Push ~200ms of frames into the output so the player never polls an empty stream. */
+  private primeOutput(frames = 10): void {
+    for (let i = 0; i < frames; i++) {
+      if (this.mode === 'ringing') this.pushRingFrame();
+      else this.pushSipAudioToDiscord();
     }
   }
 
