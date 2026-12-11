@@ -16,8 +16,20 @@ if [ ! -f dist/index.js ]; then
   done
 fi
 
+# Rebuild when dist/ is missing OR stale (sources newer than the build output —
+# e.g. after a Git Pull updated src/ while an old dist/ was still on disk;
+# live-verified failure mode: pull succeeds, stale code keeps running).
+needs_build=0
 if [ ! -f dist/index.js ]; then
-  echo "[start] dist/ not found — building from TypeScript sources..."
+  needs_build=1
+elif [ -d src ]; then
+  if [ -n "$(find src -name '*.ts' -newer dist/index.js -print -quit 2>/dev/null)" ]; then
+    needs_build=1
+  fi
+fi
+
+if [ "$needs_build" = "1" ]; then
+  echo "[start] Building from TypeScript sources (dist/ missing or stale)..."
   # Always use the project-pinned TypeScript (devDependency). The host image's
   # global tsc may be a newer major that rejects this tsconfig (live-verified:
   # TS6+ removed moduleResolution "node") — never fall back to it.
