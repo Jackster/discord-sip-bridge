@@ -18,10 +18,15 @@ Discord REST auth ✓, UDP binds ✓, DNS ✓, **outbound UDP works (STUN PASS)*
 Two live traps found & fixed: (1) ZIP unarchived into a subfolder →
 `start.sh` is now self-locating (simulation-verified); (2) the image's global
 `tsc` is TS6+ and rejects `moduleResolution: node` → `start.sh` now always builds
-with the pinned local TypeScript 5.9.3. **Open:** SIP registration to
-sipgate.co.uk — UDP 5060 times out despite working outbound UDP; `tcp`+5061 got
-ECONNRESET (5061 is TLS-only at sipgate — wrong pairing). Next tests: `tls`+5061
-(or `tcp`+5060); if trunking, media may additionally require SRTP (known v1 limit).
+with the pinned local TypeScript 5.9.3. **Open:** SIP registration to sipgate.co.uk — UDP 5060 times out despite working
+outbound UDP; `tcp`+5061 got ECONNRESET (5061 is TLS-only at sipgate — wrong pairing).
+**Update:** `tls`+5061 **proven live** — diag probe completed a full authenticated
+REGISTER over TLS from Wispbyte (401→digest→200; a second immediate probe timed out,
+consistent with provider throttling of rapid re-registrations — pace restarts).
+Diag's standalone TLS probe had a bug (listened for `connect`, TLS sockets emit
+`secureConnect`) — fixed and verified. Remaining live steps: bot registration over
+TLS (env `SIP_TRANSPORT=tls`), `/sip setup`, dial test; if the account is sipgate
+*trunking*, media may additionally require SRTP (known v1 limit).
 
 **Nothing below is marked Real against live Discord/SIP/Wispbyte** — no accounts
 were available in the build environment, and mocked tests are not proof of live

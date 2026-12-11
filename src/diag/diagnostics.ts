@@ -471,7 +471,10 @@ function probeTls(host: string, port: number): Promise<DiagCheck> {
       resolve({ name, status, detail, critical: true, how });
     try {
       const sock = tls.connect({ host, port, servername: host, timeout: 5000 });
-      sock.once('connect', () => {
+      let settled = false;
+      const onSecure = () => {
+        if (settled) return;
+        settled = true;
         let detail = 'TLS handshake OK';
         const cert = sock.getCertificate() as unknown as
           | { issuer?: { CN?: string }; valid_to?: string }
@@ -488,7 +491,13 @@ function probeTls(host: string, port: number): Promise<DiagCheck> {
           /* ignore */
         }
         done(status, detail, sock.authorized ? undefined : 'Provider uses a private/custom CA — SIP over TLS to this provider needs a custom CA configured (not supported in v1).');
-      });
+      };
+      // TLSSocket emits 'secureConnect' after the handshake (not 'connect' —
+      // listening only for 'connect' makes every TLS probe time out; found
+      // live on Wispbyte when the UA's own TLS REGISTER succeeded in the
+      // same run). Accept either event, guarded by `settled`.
+      sock.once('secureConnect', onSecure);
+      sock.once('connect', onSecure);
       sock.once('timeout', () => {
         sock.destroy();
         done('FAIL', 'timed out after 5000ms');
@@ -656,7 +665,7 @@ async function probeSipRegistration(
       auth: {
         name: authName,
         status: 'PASS',
-        detail: `provider accepted Digest credentials for user ${env.sipUsername} over ${env.sipTransport.toUpperCase()} (probe then unregistered)`,
+        detail: `provider accepted Digest credentials over ${env.sipTransport.toUpperCase()} (probe then unregistered)`,
         critical: true,
       },
       registration: {
