@@ -59,6 +59,8 @@ export class AudioBridge {
   private readonly jitter = new JitterBuffer();
   private readonly output = new PassThrough();
   private readonly player = createAudioPlayer();
+  /** The single continuous output resource (replayed if the player idles). */
+  private resource: ReturnType<typeof createAudioResource> | null = null;
   private mode: BridgeMode = 'ringing';
   private tickTimer: NodeJS.Timeout | null = null;
   private voiceLostTimer: NodeJS.Timeout | null = null;
@@ -88,12 +90,20 @@ export class AudioBridge {
     const { connection } = this.deps;
     this.player.on('error', (err) => this.deps.logger.warn(`Discord audio player error: ${err.message}`));
     this.player.on(AudioPlayerStatus.Idle, () => {
-      if (this.mode !== 'stopped') {
-        // Our stream is continuous; Idle here means the resource ended unexpectedly.
-        this.deps.logger.debug('Discord audio player went idle during bridge');
+      if (this.mode === 'stopped' || !this.resource) return;
+      // Our output stream is continuous, so Idle means playback stalled
+      // (e.g. initial underrun before the first frames). Re-playing the same
+      // resource resumes the stream instead of leaving Discord silent while
+      // the tick keeps pushing frames into the void.
+      this.deps.logger.warn('Discord audio player went idle during call — restarting playback');
+      try {
+        this.player.play(this.resource);
+      } catch (err) {
+        this.deps.logger.warn(`Discord audio player restart failed: ${(err as Error).message}`);
       }
     });
     const resource = createAudioResource(this.output, { inputType: StreamType.Opus });
+    this.resource = resource;
     connection.subscribe(this.player);
     this.player.play(resource);
     this.wireReceiver();
