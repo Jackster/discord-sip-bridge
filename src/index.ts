@@ -1,3 +1,4 @@
+import { Events } from 'discord.js';
 import { loadEnv, sipConfigured } from './config/env';
 import { ConfigStore } from './config/store';
 import { createLogger, parseLogLevel } from './util/logger';
@@ -93,7 +94,7 @@ async function main(): Promise<void> {
   clientRef = client as unknown as { user: { id: string } | null };
 
   let readyOnce = false;
-  client.once('ready', async () => {
+  client.once(Events.ClientReady, async () => {
     if (readyOnce) return;
     readyOnce = true;
     logger.info('Discord bot connected');

@@ -446,6 +446,14 @@ export class SipUa extends EventEmitter {
       this.started = false;
       throw err instanceof Error ? err : new Error(String(err));
     }
+    {
+      const ep = this.registrarEndpoint();
+      const local = this.rawBoundAddress();
+      this.safeLog(
+        'info',
+        `[sip] transport ready (${this.opts.transport.toUpperCase()}) local ${local.address}:${local.port} -> registrar ${ep.host}:${ep.port} as sip:${this.opts.username}@${this.domain()}`,
+      );
+    }
     // Kick off registration without blocking start() on the round-trip:
     // listeners attached before/around start() still observe the events.
     void this.register().catch((err: unknown) => {
@@ -789,7 +797,12 @@ export class SipUa extends EventEmitter {
       };
       tx.timer = setTimeout(() => {
         if (this.transactions.get(key) === tx) this.transactions.delete(key);
-        reject(new Error(`SIP ${method} timed out after ${timeoutMs}ms`));
+        const ep = opts?.dest ?? this.registrarEndpoint();
+        reject(
+          new Error(
+            `SIP ${method} timed out after ${timeoutMs}ms (no response from ${ep.host}:${ep.port}/${this.opts.transport})`,
+          ),
+        );
       }, timeoutMs);
       tx.timer.unref?.();
       this.transactions.set(key, tx);
