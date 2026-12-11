@@ -49,6 +49,7 @@ export function dtmfDigitToEvent(digit: string): number {
 }
 
 const SAMPLE_RATE = 8000;
+const FULL_SCALE_PCM = 32767;
 const TONE_AMPLITUDE = 8000; // per sine; the pair peaks at 16000, far from clipping
 
 /**
@@ -93,6 +94,57 @@ export function generateDtmfSequence(digits: string, codec: CodecKind): Buffer[]
   const frames: Buffer[] = [];
   for (const ch of digits) {
     frames.push(...generateDtmfFrames(ch, codec));
+  }
+  return frames;
+}
+
+/**
+ * Linear-PCM (Int16) frames for one digit at an arbitrary sample rate:
+ * `toneMs` of dual-sine tone followed by `gapMs` of silence, in 20 ms
+ * frames (`sampleRate * 0.02` samples each). Each sine is 0.15 FS, so
+ * the pair peaks at most 0.3 FS. Phase is continuous across the tone
+ * frames. Durations round up to whole frames (defaults: 100 ms tone +
+ * 60 ms gap = 8 frames). Returns [] for an invalid digit or sample rate.
+ */
+export function generateDtmfPcmFrames(
+  digit: string,
+  sampleRate: number,
+  toneMs = 100,
+  gapMs = 60,
+): Int16Array[] {
+  if (!isDtmfDigit(digit)) return [];
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) return [];
+  const samplesPerFrame = Math.round(sampleRate * 0.02);
+  if (samplesPerFrame <= 0) return [];
+
+  const freqs = DTMF_FREQUENCIES[normalizeDigit(digit)] as [number, number];
+  const toneFrames = toneMs > 0 ? Math.ceil(toneMs / 20) : 0;
+  const gapFrames = gapMs > 0 ? Math.ceil(gapMs / 20) : 0;
+
+  const amplitude = 0.15 * FULL_SCALE_PCM;
+  const frames: Int16Array[] = [];
+  const toneSamples = new Int16Array(toneFrames * samplesPerFrame);
+  for (let i = 0; i < toneSamples.length; i += 1) {
+    const t = i / sampleRate;
+    const v =
+      amplitude * Math.sin(2 * Math.PI * freqs[0] * t) +
+      amplitude * Math.sin(2 * Math.PI * freqs[1] * t);
+    toneSamples[i] = Math.round(v);
+  }
+  for (let f = 0; f < toneFrames; f += 1) {
+    frames.push(Int16Array.from(toneSamples.subarray(f * samplesPerFrame, (f + 1) * samplesPerFrame)));
+  }
+  for (let f = 0; f < gapFrames; f += 1) {
+    frames.push(new Int16Array(samplesPerFrame));
+  }
+  return frames;
+}
+
+/** Concatenated PCM frames for a digit string; invalid digits are skipped. */
+export function generateDtmfPcmSequence(digits: string, sampleRate: number): Int16Array[] {
+  const frames: Int16Array[] = [];
+  for (const ch of digits) {
+    frames.push(...generateDtmfPcmFrames(ch, sampleRate));
   }
   return frames;
 }

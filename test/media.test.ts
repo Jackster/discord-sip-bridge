@@ -146,20 +146,30 @@ test('resample: exact lengths for 8k <-> 48k helpers', () => {
   assert.equal(downsample48to8(new Int16Array(5)).length, 0);
 });
 
-test('resample: downsample is a box average, upsample interpolates', () => {
-  assert.deepEqual(
-    [...downsample48to8(new Int16Array([0, 60, 120, 180, 240, 300]))],
-    [150],
-  );
+test('resample: FIR downsample/upsample (windowed-sinc, not box average / linear)', () => {
+  // A single output from a 6-sample ramp: the FIR kernel is centred on
+  // input position 0, so this is a sinc-weighted average dominated by
+  // the early samples (74), not the box average (150).
+  const single = downsample48to8(new Int16Array([0, 60, 120, 180, 240, 300]));
+  assert.equal(single.length, 1);
+  assert.ok(Math.abs((single[0] as number) - 74) <= 30, `single ${single[0]}`);
+  // Constant signal preserved in the interior; only the first output
+  // shows the zero-extension edge transient.
   const constant = downsample48to8(new Int16Array(60).fill(-700));
-  assert.ok([...constant].every((v) => v === -700));
+  assert.ok(
+    [...constant.subarray(1)].every((v) => Math.abs(v + 700) <= 60),
+    `constant interior ${[...constant]}`,
+  );
 
+  // Bandlimited interpolation of a zero-extended 3-sample ramp: approx.
+  // the linear values mid-ramp (with sinc ringing), decaying into the
+  // zero extension at the tail instead of clamping to the last sample.
   const ramp = upsample8to48(new Int16Array([0, 600, 1200]));
   assert.equal(ramp.length, 18);
-  assert.equal(ramp[0], 0);
-  assert.ok(Math.abs((ramp[3] as number) - 300) <= 1); // halfway 0 -> 600
-  assert.ok(Math.abs((ramp[6] as number) - 600) <= 1);
-  assert.equal(ramp[17], 1200); // clamped to last sample
+  assert.ok(Math.abs(ramp[0] as number) <= 60, `ramp[0] ${ramp[0]}`); // ringing around 0
+  assert.ok(Math.abs((ramp[3] as number) - 143) <= 60, `ramp[3] ${ramp[3]}`); // ~halfway 0 -> 600
+  assert.ok(Math.abs((ramp[6] as number) - 647) <= 60, `ramp[6] ${ramp[6]}`); // at sample 600
+  assert.ok(Math.abs((ramp[17] as number) - 220) <= 60, `ramp[17] ${ramp[17]}`); // zero-extension tail
 });
 
 test('resample: sine frequency is preserved (roughly)', () => {
@@ -226,16 +236,23 @@ test('mixer: sums two speakers with gain and reports active speakers', () => {
   assert.deepEqual(mixer.activeSpeakers(), []);
 });
 
-test('mixer: clips at Int16 range', () => {
+test('mixer: soft limiter bounds output at ceiling, no hard clip or wrap', () => {
+  // Default ceiling 0.85: the tanh limiter saturates towards
+  // 0.85*32767 = 27852 and never reaches the Int16 rails / flips sign.
+  const bound = Math.ceil(0.85 * 32767);
   const mixer = new AudioMixer({ gain: 1 });
   mixer.push('a', new Int16Array(960).fill(30000));
   mixer.push('b', new Int16Array(960).fill(30000));
-  assert.ok([...mixer.pull()].every((v) => v === 32767));
+  const loud = mixer.pull();
+  assert.ok([...loud].every((v) => v >= 0 && v <= bound), `max ${Math.max(...loud)}`);
+  assert.ok(Math.max(...loud) > 27000);
 
   const neg = new AudioMixer({ gain: 1 });
   neg.push('a', new Int16Array(960).fill(-30000));
   neg.push('b', new Int16Array(960).fill(-30000));
-  assert.ok([...neg.pull()].every((v) => v === -32768));
+  const loudNeg = neg.pull();
+  assert.ok([...loudNeg].every((v) => v <= 0 && v >= -bound), `min ${Math.min(...loudNeg)}`);
+  assert.ok(Math.min(...loudNeg) < -27000);
 });
 
 test('mixer: long pushes queue excess, short pushes pad at pull', () => {
@@ -287,11 +304,13 @@ function pkt(seq: number): { sequenceNumber: number; timestamp: number; payload:
 }
 
 test('jitter buffer: reorders 2,1,3 into 1,2,3', () => {
-  const jb = new JitterBuffer();
+  let now = 0;
+  const jb = new JitterBuffer({ now: () => now });
   jb.push(pkt(2));
   jb.push(pkt(1));
   jb.push(pkt(3));
   assert.equal(jb.depth(), 3);
+  now = 1000; // past the adaptive playout deadlines
   assert.deepEqual([...(jb.pull() as Buffer)], [1]);
   assert.deepEqual([...(jb.pull() as Buffer)], [2]);
   assert.deepEqual([...(jb.pull() as Buffer)], [3]);
@@ -301,9 +320,11 @@ test('jitter buffer: reorders 2,1,3 into 1,2,3', () => {
 });
 
 test('jitter buffer: gap returns null, counts lost and resynchronises', () => {
-  const jb = new JitterBuffer();
+  let now = 0;
+  const jb = new JitterBuffer({ now: () => now });
   jb.push(pkt(10));
   jb.push(pkt(12)); // 11 missing
+  now = 1000; // past the gap deadline
   assert.deepEqual([...(jb.pull() as Buffer)], [10]);
   assert.equal(jb.pull(), null); // gap at 11
   assert.equal(jb.stats.lost, 1);
@@ -316,10 +337,12 @@ test('jitter buffer: gap returns null, counts lost and resynchronises', () => {
 });
 
 test('jitter buffer: 16-bit sequence wrap 65535 -> 0', () => {
-  const jb = new JitterBuffer();
+  let now = 0;
+  const jb = new JitterBuffer({ now: () => now });
   jb.push(pkt(65535));
   jb.push(pkt(0));
   jb.push(pkt(1));
+  now = 1000;
   assert.deepEqual([...(jb.pull() as Buffer)], [0xff]);
   assert.deepEqual([...(jb.pull() as Buffer)], [0]);
   assert.deepEqual([...(jb.pull() as Buffer)], [1]);
@@ -327,13 +350,15 @@ test('jitter buffer: 16-bit sequence wrap 65535 -> 0', () => {
 });
 
 test('jitter buffer: duplicates are dropped and counted', () => {
-  const jb = new JitterBuffer();
+  let now = 0;
+  const jb = new JitterBuffer({ now: () => now });
   jb.push(pkt(5));
   jb.push(pkt(5));
   assert.equal(jb.depth(), 1);
   assert.equal(jb.stats.duplicates, 1);
   assert.equal(jb.stats.received, 1);
   jb.push(pkt(6));
+  now = 1000;
   assert.deepEqual([...(jb.pull() as Buffer)], [5]);
   jb.push(pkt(5)); // already delivered: late
   assert.equal(jb.stats.duplicates, 2);
@@ -341,9 +366,11 @@ test('jitter buffer: duplicates are dropped and counted', () => {
 });
 
 test('jitter buffer: bounded by capacity, and reset clears state', () => {
-  const jb = new JitterBuffer({ capacity: 3 });
+  let now = 0;
+  const jb = new JitterBuffer({ capacity: 3, now: () => now });
   for (let s = 1; s <= 6; s += 1) jb.push(pkt(s));
   assert.equal(jb.depth(), 3);
+  now = 1000; // past the adaptive playout deadlines
   assert.deepEqual([...(jb.pull() as Buffer)], [1]);
   assert.deepEqual([...(jb.pull() as Buffer)], [2]);
   assert.deepEqual([...(jb.pull() as Buffer)], [3]);
@@ -352,9 +379,25 @@ test('jitter buffer: bounded by capacity, and reset clears state', () => {
   jb.push(pkt(100));
   jb.reset();
   assert.equal(jb.depth(), 0);
-  assert.deepEqual({ ...jb.stats }, { received: 0, lost: 0, reordered: 0, duplicates: 0 });
+  assert.deepEqual(
+    { ...jb.stats },
+    {
+      received: 0,
+      lost: 0,
+      lostNetwork: 0,
+      overflowDropped: 0,
+      latePackets: 0,
+      duplicates: 0,
+      reordered: 0,
+      underruns: 0,
+      plcFrames: 0,
+      targetDelayMs: 40,
+      maxDepth: 0,
+    },
+  );
   // After reset the next packet establishes a fresh expectation.
   jb.push(pkt(42));
+  now = 2000;
   assert.deepEqual([...(jb.pull() as Buffer)], [42]);
 });
 
