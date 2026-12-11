@@ -5,11 +5,12 @@ Legend: **Impl** = implemented in code · **Auto** = verified by automated tests
 without resources only the project owner has (Wispbyte instance, Discord bot
 token, SIP account, phones/Discord clients).
 
-Automated evidence (2026-12-10, this machine): `npm run typecheck` clean;
-`npm test` **70/70 pass** (media 33 · SIP unit+loopback 18 · Discord builders 10 ·
-core/config/controller 8 · bridge 1). `npm run build` succeeds; `npm run diag`
-runs end-to-end (Node 26, Opus + DAVE load, UDP binds OK, STUN returned a public
-mapping `…:49798`, Discord TCP 443 OK, idle-diag RSS 69 MB).
+Automated evidence (updated 2026-12-11, M8): `npm run typecheck` clean;
+`npm test` **100/100 pass** (media 33 · SIP unit+loopback+RFC-review 41 ·
+Discord builders 10 · guild-binding 6 · core/config/controller 8 · bridge/opus 2).
+`npm run build` succeeds; `npm run diag` (v2) runs end-to-end locally and from a
+**simulated production install** of the deployment ZIP in a clean temp dir
+(32 packages, WASM Opus PASS, DAVE PASS, deploy-lockfile audit **0 vulnerabilities**).
 
 **Nothing below is marked Real against live Discord/SIP/Wispbyte** — no accounts
 were available in the build environment, and mocked tests are not proof of live
@@ -41,7 +42,7 @@ interoperability (spec §18).
 | Incoming INVITE, 180/200/ACK, busy 486, CANCEL→487, BYE, 603 reject, 480 timeout (controller) | Impl · Auto (loopback; controller-level paths covered by fake-UA tests) |
 | SDP G.711 PCMA/PCMU + telephone-event, offered payload types honoured | Impl · Auto |
 | RTP send/receive, symmetric learning | Impl · Auto (loopback: provider receives our RTP at its source endpoint, PT 8) |
-| TCP/TLS transports | Impl, **not Auto-verified** (UDP loopback only; TCP framing code path untested) |
+| TCP/TLS transports | Impl · **Auto-verified at M8** (fake TCP/TLS providers: fragmentation, coalescing, CRLF keepalives, cert validation). Live provider still pending |
 | Live provider registration/call | **Blocked** (needs SIP account) |
 
 ## M3 — Discord audio proof of concept
@@ -99,13 +100,38 @@ Consecutive/missed/rejected/cancelled/disconnect cases are covered in code and
 partially in tests; live repetition of each scenario is part of the on-service
 checklist in DEPLOYMENT.md §7.
 
+## M8 — Deployment readiness & SIP interoperability
+
+| Workstream | Status |
+|---|---|
+| Deployment ZIP (`npm run package:deploy` → `discord-sip-bridge-deploy.zip`, 83 KiB) | Impl · Auto (contents verified: compiled `dist/`, production manifest+lockfile, `.env.example`, `data/`, `start.sh`, `DEPLOY.txt`; no `node_modules`/tests/Git/`.node` binaries — script asserts). Simulated clean production install ran diag green. **Real on Wispbyte: Blocked** |
+| Native deps on Linux/Node 22 | Opus no longer native by default (WASM). `@snazzah/davey` prebuilds exist for linux-x64/arm64 gnu+musl (verified from lockfile/release assets). On-host install remains owner-tested |
+| GitHub deployment research | Done (`docs/GITHUB-DEPLOYMENT.md`): Clone/Pull + `AUTO_UPDATE` verified; push-triggered deploy **not verified**; must explicitly select Node 22 image (default may be 19); 14-day login / 30-day storage gotchas documented |
+| Single-port hosting | Impl · Auto: persistent TCP/TLS signalling with RFC 5626 CRLF keepalives (tested vs fake TCP provider incl. fragmentation/coalescing), configurable keepalive interval, advertised RTP port override (`SIP_PUBLIC_ADDRESS=host:port`, tested), symmetric RTP + rport (pre-existing). Single-socket SIP+RTP multiplexing **deliberately not implemented** — documented Option A (TCP signalling + RTP bound to the allocated port) avoids needing it |
+| Diagnostics v2 (§3 list) | Impl · Auto (local + simulated-install runs). PASS/FAIL/WARNING/NOT TESTED for all 17 required areas; outbound UDP vs inbound reachability explicitly distinguished; SIP auth/registration probed through the real UA (live-provider run still owner-side); `--listen` INVITE mode and `--voice-check` DAVE join implemented; sanitised copyable report (`--report`). No credentials in any output |
+| SIP RFC review (§4) | Done (`docs/SIP-REVIEW.md`): 23 new tests (41 SIP total). Fixed: 64 KiB stream cap, CRLF keepalive both directions, per-nonce digest counter + stale retry, advertised RTP port, private-SDP warning, registration failure classification (status+reason), CANCEL-after-ACK→481, CANCEL/duplicate-INVITE during accepting, Content-Length truncation, TLS `secureConnect`. Residual risks documented (no SRTP/UDP retransmit/IPv6/SRV; `>64 KiB` TCP messages torn down) |
+| Operator setup (§5) | Impl · Auto: minimum config = `DISCORD_TOKEN` + `SIP_HOST/USERNAME/PASSWORD`; defaults elsewhere. Guild binding: `DISCORD_GUILD_ID` hard-bind > first-setup profile binding > unbound; `DISCORD_OWNER_ID` owner bypass; enforced in `/sip`, `/call`, and buttons (6 tests). Exact 8-step workflow in `docs/DEPLOYMENT.md` |
+| Live-debugging logging (§6) | Impl: distinct log lines for registration failure class (401/403/timeout/DNS), invite-not-arriving guidance (`--listen`), voice join/DAVE failures (4017 hints), no-RTP-after-answer watchdog (one-way audio), wrong-RTP-destination (private-SDP warning), codec 488, event-loop lag + cgroup memory in diag/`/sip status`. Copyable sanitised report via `--report` |
+| Opus dependency review (§7) | Done (`docs/OPUS-BENCHMARK.md`): `libopus-wasm@0.5.1` encode 86–87% / decode 97–98% of native at matched 64 kbps, identical packets, ~20× CPU headroom under the 35% cap. **Switched**: WASM primary behind `OpusCodec` (async factory, bitrate pinned), native `@discordjs/opus` → optional dep (repo only; absent from deploy manifest). Cross-decode test green. Deploy-lockfile audit: **0 vulns** (repo full-tree audit still shows the optional native chain locally — install-time only, never on Wispbyte deploys) |
+| Security review | Prod install: 0 audit vulns, no install scripts needed. Guild binding + owner model; log redaction incl. Authorization headers; caller masking in listen mode; TLS certificate validation enforced (tested with self-signed cert + positive control). Remaining accepted risks: WASM package is young (0.5.x, mitigated by pinned version + compiled native fallback); embedded test-only self-signed PEM in `test/sip-review.test.ts` is not a credential |
+
+**Exact operator steps to begin live testing** (full detail in `docs/DEPLOYMENT.md`):
+1. Create Wispbyte Node instance; select **Node 22** image explicitly.
+2. Upload+unzip `discord-sip-bridge-deploy.zip` (or GitHub Clone per `docs/GITHUB-DEPLOYMENT.md`).
+3. Set `DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, `SIP_HOST`, `SIP_USERNAME`, `SIP_PASSWORD` (+ recommended `DISCORD_GUILD_ID`; port vars per single-port Option A).
+4. Startup: `npm install --omit=dev --no-audit --no-fund && sh start.sh` (do not add `--omit=optional`).
+5. Temporarily run `npm run diag` → confirm PASS lines (Node, Opus, DAVE, binds, SIP registration); copy the report block if anything FAILs.
+6. `npm run diag -- --listen 60` → dial the number → expect INVITE PASS (proves inbound path on this host).
+7. Restore startup command, start bot, `/sip setup` in Discord, `/sip status`.
+8. Dial again; answer from Discord; verify two-way audio, then run the §18 scenarios (missed/rejected/cancelled/concurrent-busy/repeat calls).
+
 ## Known limitations (v1)
 
 1. **No SRTP** — providers mandating SRTP trunking (e.g. sipgate *trunking*)
    are incompatible until SRTP lands; plain G.711 RTP providers work.
 2. **Outbound calls not implemented** (architecture allows adding later).
 3. One call at a time by design (486 to others).
-4. TCP/TLS SIP transports implemented but not yet test-verified.
+4. SIP over TCP/TLS is loopback-test-verified (M8) but not yet exercised against a live provider; UDP client-transaction retransmission, IPv6, and DNS SRV are not implemented (see `docs/SIP-REVIEW.md` residual risks).
 5. Single SIP profile / single Discord server active in v1 (schema supports more).
 6. Wispbyte inbound-UDP behaviour unknown until `npm run diag` + a live dial
    test on the service — if blocked, fallbacks are in DEPLOYMENT.md §5.

@@ -36,6 +36,12 @@ Linux container, custom panel, `/home/container`). Runtime requirement:
 4. **Start the bot.** Panel startup command:
    - From the deployment ZIP (prebuilt `dist/` included):
      `npm install --omit=dev --no-audit --no-fund && sh start.sh`
+     The production manifest deliberately excludes the native Opus package
+     (WASM backend is primary; `npm audit` on the deploy lockfile: **0
+     vulnerabilities**). ⚠️ Do **not** add `--omit=optional` — that also
+     skips the `@snazzah/davey` platform package and breaks Discord voice
+     encryption. Native fallback if ever needed: `npm install --no-save
+     @discordjs/opus@0.11.0` and set `OPUS_BACKEND=native`.
    - From a repo checkout (needs the `typescript` devDependency):
      `npm install --no-audit --no-fund && npm run build && npm start`
    First install downloads native prebuilds for `linux-x64/arm64`; on the free
@@ -136,7 +142,7 @@ npm run diag -- --voice-check <GUILD> <CHANNEL>   # live DAVE voice join test
 | Node.js version | Runtime ≥ 22.12 (voice lib requirement) |
 | Available memory | RSS vs container limit (idle target <150 MB) |
 | Event-loop lag | Core not saturated/throttled *right now* |
-| Native Opus / DAVE loading | The exact native modules the bot needs load on this image |
+| Opus codec (WASM primary) / DAVE loading | The codec backends and DAVE module load on this image (native Opus fallback status also reported) |
 | Discord authentication | REST login with your token works (401 = bad/reset token) |
 | Discord voice connection | Only with `--voice-check`: real join + DAVE session reached Ready |
 | UDP binds | SIP/RTP ports are bindable on this container |

@@ -1,8 +1,10 @@
 node_modules/
 dist/
+deploy/
 data/
 .env
 *.log
 npm-debug.log*
 coverage/
 .DS_Store
+diag-report.txt
