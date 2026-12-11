@@ -79,7 +79,7 @@ export function loadEnv(cwd: string = process.cwd()): EnvConfig {
     sipRegisterInterval: pickInt(vars, 'SIP_REGISTER_INTERVAL', 300),
     sipKeepAliveInterval: Math.min(300, Math.max(5, pickInt(vars, 'SIP_KEEPALIVE_INTERVAL', 30))),
     codecPreference: parseCodecPreference(vars['SIP_CODEC_PREFERENCE']),
-    sipOpusBitrate: Math.min(512000, Math.max(8000, pickInt(vars, 'SIP_OPUS_BITRATE', 32000))),
+    sipOpusBitrate: Math.min(512000, Math.max(8000, pickInt(vars, 'SIP_OPUS_BITRATE', 64000))),
     discordOpusBitrate: Math.min(512000, Math.max(16000, pickInt(vars, 'DISCORD_OPUS_BITRATE', 96000))),
     discordOpusComplexity: Math.min(10, Math.max(0, pickInt(vars, 'DISCORD_OPUS_COMPLEXITY', 9))),
     discordVoiceMono: ['1', 'true', 'yes'].includes((vars['DISCORD_VOICE_MONO'] ?? '').toLowerCase()),

@@ -132,7 +132,7 @@ into it.
 | `SIP_REGISTER_INTERVAL` | | `300` | Registration expiry requested (seconds) |
 | `SIP_KEEPALIVE_INTERVAL` | | `30` | TCP/TLS CRLF ping + OPTIONS keepalive cadence (seconds) |
 | `SIP_CODEC_PREFERENCE` | | `opus,g722,pcma,pcmu` | Codec negotiation order (most preferred first). Only codecs the provider actually offers in SDP **and** this bot implements can be selected; the negotiated codec is logged per call |
-| `SIP_OPUS_BITRATE` | | `32000` | Bitrate for SIP-bound Opus when an Opus session is negotiated |
+| `SIP_OPUS_BITRATE` | | `64000` | Bitrate for SIP-bound Opus when an Opus session is negotiated |
 | `SIP_LOCAL_PORT` | | `5060` | Local signalling bind port (UDP; source port for TCP/TLS) |
 | `RTP_PORT_MIN` / `RTP_PORT_MAX` | | `10000` / `10010` | Media (RTP) bind range — see *Single-port hosts* |
 | `SIP_PUBLIC_ADDRESS` | | — | Advertised public `host` or `host:port` for NAT/hosted setups |

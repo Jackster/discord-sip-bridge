@@ -190,18 +190,31 @@ export class AudioBridge {
         this.deps.logger.info('Discord audio player is now Playing');
       }
     });
-    const resource = this.attachFreshResource();
-    // Prime a cushion BEFORE play: the player polls the stream every 20ms and
-    // treats an empty buffer as end-of-stream padding burn-down (see above).
-    this.primeOutput();
-    connection.subscribe(this.player);
-    this.player.play(resource);
     this.wireReceiver();
     this.wireConnectionLifecycle();
     // Start the scheduler BEFORE awaiting Playing: the player only reaches
     // Playing once frames flow into it, so awaiting first would deadlock-wait
     // the full timeout (live-verified bug).
     this.scheduler.start();
+    // Wait for the voice connection to become Ready BEFORE subscribing+playing:
+    // pre-Ready, the player drains frames into the void, which burns its
+    // silence padding and kills the resource at the Ready transition
+    // (live-verified on every call). Ringing frames buffered in the master
+    // stream meanwhile are bounded by writePacket's backpressure guard.
+    const connState = (connection as { state?: { status?: string } }).state;
+    if (connState && connState.status !== VoiceConnectionStatus.Ready) {
+      try {
+        await entersState(connection, VoiceConnectionStatus.Ready, 10000);
+      } catch {
+        this.deps.logger.warn('Discord voice connection not Ready within 10s — starting playback anyway');
+      }
+    }
+    const resource = this.attachFreshResource();
+    // Prime a cushion BEFORE play: the player polls the stream every 20ms and
+    // treats an empty buffer as end-of-stream padding burn-down (see above).
+    this.primeOutput();
+    connection.subscribe(this.player);
+    this.player.play(resource);
     try {
       await entersState(this.player, AudioPlayerStatus.Playing, 5000);
     } catch {
@@ -220,7 +233,7 @@ export class AudioBridge {
     if (session) {
       try {
         this.sipCodec = await createSipCodec(session.codecName, session.payloadType, {
-          opusBitrate: this.deps.sipOpusBitrate ?? 32000,
+          opusBitrate: this.deps.sipOpusBitrate ?? 64000,
           opusChannels: session.channels,
         });
         this.inResampler = new PolyphaseResampler(session.sampleRate, 48000);
