@@ -106,7 +106,9 @@ async function runListenMode(
   });
 
   let registered = false;
-  let inviteSeen: { at: string; callerMasked: string } | null = null;
+  // Holder object: TS control-flow cannot see assignments made inside event
+  // closures, so a plain `let` would narrow to `null` at the summary site.
+  const inviteState: { seen: { at: string; callerMasked: string } | null } = { seen: null };
   ua.on('registered', () => {
     registered = true;
     console.log(`[PASS] SIP registration succeeded — now listening ${seconds}s. Dial the number now.`);
@@ -115,12 +117,12 @@ async function runListenMode(
     console.log(`[FAIL] SIP registration failed: ${redactSecrets(err.message, [env.sipPassword])}`);
   });
   ua.on('incoming-call', (handle: { caller: { number: string; displayName: string }; reject: (c?: number) => void }) => {
-    inviteSeen = {
+    inviteState.seen = {
       at: new Date().toISOString(),
       callerMasked: maskCallerId(handle.caller.number || ''),
     };
     console.log(
-      `[INFO] Incoming INVITE received at ${inviteSeen.at} from caller ${inviteSeen.callerMasked} — inbound signalling reaches this host. Rejecting with 486 (listen-only mode).`,
+      `[INFO] Incoming INVITE received at ${inviteState.seen.at} from caller ${inviteState.seen.callerMasked} — inbound signalling reaches this host. Rejecting with 486 (listen-only mode).`,
     );
     handle.reject(486);
   });
@@ -147,9 +149,10 @@ async function runListenMode(
       ? '[PASS] SIP registration (listen mode)'
       : '[FAIL] SIP registration (listen mode): never registered during the window — see register-failed lines above',
   );
-  if (inviteSeen) {
+  const seenNow = inviteState.seen;
+  if (seenNow) {
     lines.push(
-      `[PASS] Incoming SIP INVITE reception: INVITE arrived at ${inviteSeen.at} from caller ${inviteSeen.callerMasked} — inbound SIP signalling reaches this host (486 was returned because listen mode never answers)`,
+      `[PASS] Incoming SIP INVITE reception: INVITE arrived at ${seenNow.at} from caller ${seenNow.callerMasked} — inbound SIP signalling reaches this host (486 was returned because listen mode never answers)`,
     );
   } else {
     lines.push(
@@ -162,7 +165,7 @@ async function runListenMode(
   console.log('');
   for (const l of lines) console.log(l);
   console.log('[NT  ] Incoming/outgoing RTP: not tested in listen mode (calls are never answered here). Prove RTP with a live answered call via the bot + /sip status counters.');
-  return inviteSeen ? 0 : 1;
+  return inviteState.seen ? 0 : 1;
 }
 
 main().catch((err) => {

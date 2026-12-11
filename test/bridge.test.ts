@@ -92,7 +92,7 @@ test('bridge: SIP RTP in, Discord Opus in -> G.711 frames out; mute silences Dis
   speaking.emit('start', 'user1');
   const userStream = streams.get('user1');
   assert.ok(userStream, 'bridge subscribed to user1 stream');
-  const opus = new OpusCodec(48000, 2);
+  const opus = await OpusCodec.create(48000, 2);
   const mono48 = sinePcm16(960, 48000, 440);
   const stereo = Buffer.alloc(960 * 2 * 2);
   for (let i = 0; i < 960; i++) {
@@ -127,4 +127,53 @@ test('bridge: SIP RTP in, Discord Opus in -> G.711 frames out; mute silences Dis
   assert.equal(voiceLost, false);
 
   await bridge.stop();
+});
+
+test('opus: wasm and native backends cross-decode each other', async () => {
+  const mono48 = sinePcm16(960, 48000, 330);
+  const stereo = Buffer.alloc(960 * 2 * 2);
+  for (let i = 0; i < 960; i++) {
+    stereo.writeInt16LE(mono48[i], i * 4);
+    stereo.writeInt16LE(mono48[i], i * 4 + 2);
+  }
+  const savedBackend = process.env.OPUS_BACKEND;
+  try {
+    process.env.OPUS_BACKEND = 'wasm';
+    const wasm = await OpusCodec.create(48000, 2);
+    assert.equal(wasm.backend, 'wasm');
+    const wasmPacket = wasm.encodeStereoPcm48(stereo);
+
+    process.env.OPUS_BACKEND = 'native';
+    let native: OpusCodec | null = null;
+    try {
+      native = await OpusCodec.create(48000, 2);
+    } catch {
+      native = null; // native is an optional dependency; absence is acceptable in minimal installs
+    }
+    if (native) {
+      assert.equal(native.backend, 'native');
+      const nativePacket = native.encodeStereoPcm48(stereo);
+      // Cross-decode both directions; correct frame length + audible energy.
+      const fromWasm = native.decodeToStereoPcm48(wasmPacket);
+      const fromNative = wasm.decodeToStereoPcm48(nativePacket);
+      assert.equal(fromWasm.length, stereo.length);
+      assert.equal(fromNative.length, stereo.length);
+      const energy = (buf: Buffer) => {
+        let s = 0;
+        for (let i = 0; i + 1 < buf.length; i += 2) { const v = buf.readInt16LE(i); s += v * v; }
+        return Math.sqrt(s / (buf.length / 2));
+      };
+      assert.ok(energy(fromWasm) > 500, 'native decodes wasm packet with tone energy');
+      assert.ok(energy(fromNative) > 500, 'wasm decodes native packet with tone energy');
+      native.dispose();
+    } else {
+      // WASM-only install: at least verify self round-trip.
+      const back = wasm.decodeToStereoPcm48(wasmPacket);
+      assert.equal(back.length, stereo.length);
+    }
+    wasm.dispose();
+  } finally {
+    if (savedBackend === undefined) delete process.env.OPUS_BACKEND;
+    else process.env.OPUS_BACKEND = savedBackend;
+  }
 });

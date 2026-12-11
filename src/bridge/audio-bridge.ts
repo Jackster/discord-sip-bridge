@@ -53,7 +53,8 @@ const TICK_MS = 20;
  */
 export class AudioBridge {
   private readonly deps: BridgeDeps;
-  private readonly codec: OpusCodec;
+  /** Created asynchronously in startRinging() (WASM init); null until then. */
+  private codec: OpusCodec | null = null;
   private readonly mixer = new AudioMixer();
   private readonly jitter = new JitterBuffer();
   private readonly output = new PassThrough();
@@ -76,11 +77,12 @@ export class AudioBridge {
 
   constructor(deps: BridgeDeps) {
     this.deps = deps;
-    this.codec = new OpusCodec(48000, 2);
   }
 
   /** Attach the audio player to the voice connection and start ringing into it. */
   async startRinging(): Promise<void> {
+    this.codec = await OpusCodec.create(48000, 2);
+    this.deps.logger.info(`Opus backend: ${this.codec.backend}${this.codec.backend === 'native' ? ' (fallback — WASM unavailable)' : ''}`);
     const { connection } = this.deps;
     this.player.on('error', (err) => this.deps.logger.warn(`Discord audio player error: ${err.message}`));
     this.player.on(AudioPlayerStatus.Idle, () => {
@@ -149,6 +151,8 @@ export class AudioBridge {
     this.mixer.reset();
     this.jitter.reset();
     this.dtmfFrames = [];
+    this.codec?.dispose();
+    this.codec = null;
     try {
       this.player.stop(true);
     } catch {
@@ -179,7 +183,7 @@ export class AudioBridge {
       }
       this.mixer.addInput(userId);
       stream.on('data', (opusPacket: Buffer) => {
-        if (this.mode !== 'live') return;
+        if (this.mode !== 'live' || !this.codec) return;
         try {
           const pcmStereo = this.codec.decodeToStereoPcm48(opusPacket);
           const mono = stereoPcmToMono(pcmStereo);
@@ -272,6 +276,7 @@ export class AudioBridge {
   }
 
   private pushRingFrame(): void {
+    if (!this.codec) return;
     const frame = new Int16Array(FRAME_SAMPLES_48K);
     for (let i = 0; i < FRAME_SAMPLES_48K; i++) {
       frame[i] = this.ringPcm[this.ringPos];
@@ -281,6 +286,7 @@ export class AudioBridge {
   }
 
   private pushSipAudioToDiscord(): void {
+    if (!this.codec) return;
     const session = this.deps.sip.session();
     let samples48 = silenceFrame48();
     if (session && !this.mutedCaller) {

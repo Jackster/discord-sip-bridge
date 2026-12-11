@@ -19,10 +19,13 @@
     "package:deploy": "node scripts/make-deploy-package.mjs"
   },
   "dependencies": {
-    "@discordjs/opus": "0.11.0",
     "@discordjs/voice": "0.19.2",
     "discord.js": "14.28.1",
+    "libopus-wasm": "0.5.1",
     "libsodium-wrappers": "0.8.4"
+  },
+  "optionalDependencies": {
+    "@discordjs/opus": "0.11.0"
   },
   "devDependencies": {
     "@types/node": "26.6.12",

@@ -72,12 +72,12 @@ export async function runDiagnostics(env: EnvConfig, opts: DiagnosticsOptions = 
   checks.push(await probeMemory());
   checks.push(await probeEventLoopLag());
 
-  // --- Native modules ----------------------------------------------------------
-  const opus = probeOpus();
+  // --- Codec modules -------------------------------------------------------------
+  const opus = await probeOpus();
   checks.push({
-    name: 'Native Opus loading (@discordjs/opus)',
+    name: 'Opus codec loading (WASM primary, native fallback)',
     status: opus.ok ? 'PASS' : 'FAIL',
-    detail: opus.detail + (opus.ok ? '' : ' — native module failed to load; host image may lack a matching prebuild (see docs/OPUS-BENCHMARK.md)'),
+    detail: opus.detail + (opus.ok ? '' : ' — no Opus backend could initialise on this host (see docs/OPUS-BENCHMARK.md)'),
     critical: true,
   });
 
@@ -473,9 +473,11 @@ function probeTls(host: string, port: number): Promise<DiagCheck> {
       const sock = tls.connect({ host, port, servername: host, timeout: 5000 });
       sock.once('connect', () => {
         let detail = 'TLS handshake OK';
-        const cert = sock.getCertificate();
-        const issuer = cert && typeof cert === 'object' ? (cert.issuer as { CN?: string } | undefined)?.CN : undefined;
-        const validTo = cert && typeof cert === 'object' ? (cert.valid_to as string | undefined) : undefined;
+        const cert = sock.getCertificate() as unknown as
+          | { issuer?: { CN?: string }; valid_to?: string }
+          | null;
+        const issuer = cert?.issuer?.CN;
+        const validTo = cert?.valid_to;
         if (issuer) detail += `; issuer CN=${issuer}`;
         if (validTo) detail += `; cert valid until ${validTo}`;
         if (!sock.authorized) detail += '; WARNING: certificate not authorised by system trust store';
