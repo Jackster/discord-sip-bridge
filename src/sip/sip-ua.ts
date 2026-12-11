@@ -56,6 +56,8 @@ export interface SipUaOptions {
   userAgent?: string;
   onRtpPacket?: (pkt: Buffer, remote: { address: string; port: number }) => void;
   log?: SipLogger;
+  /** RFC 5626 CRLF keepalive interval in seconds (default 30 when undefined). */
+  keepAliveIntervalSeconds?: number;
 }
 
 export interface IncomingCallHandle {
@@ -197,6 +199,22 @@ function headerWithTag(value: string, tag: string): string {
   return `${value};tag=${tag}`;
 }
 
+/** 10/8, 172.16/12, 192.168/16, 127/8 (plus IPv6 loopback/ULA/link-local). */
+function isPrivateOrLoopbackAddress(addr: string): boolean {
+  const a = addr.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (a === '::1' || a === 'localhost') return true;
+  if (a.startsWith('fe80:') || a.startsWith('fc') && a.includes(':') || a.startsWith('fd') && a.includes(':')) return true;
+  const parts = a.split('.');
+  if (parts.length !== 4) return false;
+  const nums = parts.map((p) => Number(p));
+  if (!nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) return false;
+  const [o1, o2] = nums as number[];
+  if (o1 === 10 || o1 === 127) return true;
+  if (o1 === 172 && o2 >= 16 && o2 <= 31) return true;
+  if (o1 === 192 && o2 === 168) return true;
+  return false;
+}
+
 interface PendingTransaction {
   key: string;
   resolve: (msg: SipMessage) => void;
@@ -270,6 +288,8 @@ export class SipUa extends EventEmitter {
   private registerBackoffMs = 5000;
   private refreshTimer: NodeJS.Timeout | null = null;
   private optionsTimer: NodeJS.Timeout | null = null;
+  private keepAliveTimer: NodeJS.Timeout | null = null;
+  private readonly nonceCounts = new Map<string, number>();
   private retryTimer: NodeJS.Timeout | null = null;
   private registerCSeq = 0;
   private standaloneCSeq = 0;
@@ -296,6 +316,16 @@ export class SipUa extends EventEmitter {
     } catch {
       /* logger must never break the UA */
     }
+  }
+
+  private keepAliveIntervalSeconds(): number {
+    const v = this.opts.keepAliveIntervalSeconds;
+    return v === undefined ? 30 : v;
+  }
+
+  private optionsIntervalMs(): number {
+    const s = this.keepAliveIntervalSeconds();
+    return Number.isFinite(s) && s > 0 ? Math.max(5000, s * 1000) : 60000;
   }
 
   // ------------------------------------------------------------ addressing
@@ -544,11 +574,19 @@ export class SipUa extends EventEmitter {
           this.safeLog('warn', `[sip] stream framing error: ${err instanceof Error ? err.message : String(err)}`);
         }
       });
-      socket.once('connect', () => {
+      const onConnect = (): void => {
         this.streamConnected = true;
         this.reconnectDelayMs = 1000;
+        this.startKeepAliveTimer();
         if (!settled) { settled = true; resolve(); }
-      });
+      };
+      socket.once('connect', onConnect);
+      if (this.opts.transport === 'tls') {
+        // TLSSocket signals handshake completion with secureConnect (and
+        // may also emit connect); resolving twice is guarded by `settled`
+        // and startKeepAliveTimer() clears any prior timer.
+        (socket as tls.TLSSocket).once('secureConnect', onConnect);
+      }
       socket.on('error', (err: Error) => {
         this.safeLog('error', `[sip] stream socket error: ${err.message}`);
         if (!settled) { settled = true; reject(err); }
@@ -559,6 +597,12 @@ export class SipUa extends EventEmitter {
         if (this.streamSocket === socket) this.streamSocket = null;
         this.streamBuffer = Buffer.alloc(0);
         this.transportReady = false;
+        this.clearKeepAliveTimer();
+        // Transport loss invalidates any registration; the reconnect path
+        // re-registers when the socket is re-established.
+        this.registered = false;
+        this.clearRefreshTimer();
+        this.clearOptionsTimer();
         this.rejectAllTransactions(new Error('SIP transport closed'));
         if (!settled) { settled = true; reject(new Error('SIP transport closed')); }
         if (this.started && !this.stopping) {
@@ -593,21 +637,93 @@ export class SipUa extends EventEmitter {
     this.reconnectTimer.unref?.();
   }
 
+  private static readonly STREAM_BUFFER_CAP = 64 * 1024;
+
+  private writeCrlf(): void {
+    const socket = this.streamSocket;
+    if (!socket || socket.destroyed || !socket.writable) return;
+    try {
+      socket.write('\r\n', 'utf8', (err) => {
+        if (err) this.safeLog('debug', `[sip] CRLF keepalive write failed: ${err.message}`);
+      });
+    } catch (err) {
+      this.safeLog('debug', `[sip] CRLF keepalive write failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private startKeepAliveTimer(): void {
+    this.clearKeepAliveTimer();
+    if (this.opts.transport === 'udp') return;
+    const sec = this.keepAliveIntervalSeconds();
+    if (!Number.isFinite(sec) || sec <= 0) return;
+    this.keepAliveTimer = setInterval(() => {
+      if (!this.streamConnected || this.stopping) return;
+      this.writeCrlf();
+    }, Math.floor(sec * 1000));
+    this.keepAliveTimer.unref?.();
+  }
+
+  private clearKeepAliveTimer(): void {
+    if (this.keepAliveTimer) { clearInterval(this.keepAliveTimer); this.keepAliveTimer = null; }
+  }
+
+  private checkStreamBufferOverflow(): boolean {
+    if (this.streamBuffer.length <= SipUa.STREAM_BUFFER_CAP) return false;
+    this.safeLog(
+      'warn',
+      `[sip] stream buffer overflow: ${this.streamBuffer.length} bytes exceeds ${SipUa.STREAM_BUFFER_CAP} byte cap, destroying stream socket`,
+    );
+    this.streamBuffer = Buffer.alloc(0);
+    try { this.streamSocket?.destroy(); } catch { /* ignore */ }
+    return true;
+  }
+
   private processStreamBuffer(): void {
     for (;;) {
-      const sep = findHeaderSeparator(this.streamBuffer);
-      if (!sep) return;
-      const headerBytes = this.streamBuffer.subarray(0, sep.index);
+      const buf = this.streamBuffer;
+      if (buf.length === 0) return;
+
+      // RFC 5626 CRLF keepalives at frame boundaries: strip leading CRLF(s).
+      // A partial CRLF (single '\r', or '\r\n\r' which may be half of a
+      // double-CRLF split across TCP chunks) waits for more bytes.
+      if (buf.length === 1 && buf[0] === 13) return;
+      if (buf.length === 3 && buf[0] === 13 && buf[1] === 10 && buf[2] === 13) return;
+      if (buf.length >= 4 && buf[0] === 13 && buf[1] === 10 && buf[2] === 13 && buf[3] === 10) {
+        // Double CRLF = keepalive response from the peer: reply once.
+        this.streamBuffer = Buffer.from(buf.subarray(4));
+        this.writeCrlf();
+        continue;
+      }
+      if (buf.length >= 2 && buf[0] === 13 && buf[1] === 10) {
+        this.streamBuffer = Buffer.from(buf.subarray(2));
+        continue;
+      }
+      if (buf[0] === 10) {
+        this.streamBuffer = Buffer.from(buf.subarray(1));
+        continue;
+      }
+
+      const sep = findHeaderSeparator(buf);
+      if (!sep) {
+        this.checkStreamBufferOverflow();
+        return;
+      }
+      const headerBytes = buf.subarray(0, sep.index);
       const headerText = headerBytes.toString('utf8');
       const parsedHead = parseSipMessage(headerText);
       const clRaw = getHeader(parsedHead, 'content-length');
       let contentLength = clRaw !== null ? parseInt(clRaw, 10) : 0;
       if (!Number.isFinite(contentLength) || contentLength < 0) contentLength = 0;
       const total = sep.index + sep.length + contentLength;
-      if (this.streamBuffer.length < total) return;
-      const frame = this.streamBuffer.subarray(0, total).toString('utf8');
-      this.streamBuffer = this.streamBuffer.subarray(total);
-      this.handleRawMessage(frame, null);
+      if (buf.length < total) {
+        this.checkStreamBufferOverflow();
+        return;
+      }
+      const frame = buf.subarray(0, total).toString('utf8');
+      this.streamBuffer = Buffer.from(buf.subarray(total));
+      // Empty frames (only separators) must never reach handleRawMessage.
+      if (frame.trim().length > 0) this.handleRawMessage(frame, null);
+      if (this.streamBuffer.length === 0) return;
     }
   }
 
@@ -710,7 +826,14 @@ export class SipUa extends EventEmitter {
           this.clearRefreshTimer();
           this.clearOptionsTimer();
           const status = result ? result.status : 'no response';
-          const err = new Error(`REGISTER failed with status ${status}`);
+          const reason = result && result.response.reasonPhrase && result.response.reasonPhrase.trim().length > 0
+            ? result.response.reasonPhrase.trim()
+            : (typeof status === 'number' ? reasonPhrase(status) : 'no response');
+          const err = new Error(
+            typeof status === 'number'
+              ? `SIP registration failed: ${status} ${reason}`
+              : `SIP registration failed: ${status}`,
+          );
           this.safeLog('warn', `[sip] ${err.message}`);
           this.emit('register-failed', err);
           this.scheduleRegisterRetry();
@@ -760,7 +883,14 @@ export class SipUa extends EventEmitter {
   ): { name: string; value: string } {
     const qop = selectQop(challenge.qop);
     const cnonce = qop ? randomHex(8) : undefined;
-    const nc = qop ? '00000001' : undefined;
+    // RFC 7616 §3.4.2: nc increments for each request reusing the same
+    // nonce value; a fresh nonce starts again at 00000001.
+    let nc: string | undefined;
+    if (qop) {
+      const count = (this.nonceCounts.get(challenge.nonce) ?? 0) + 1;
+      this.nonceCounts.set(challenge.nonce, count);
+      nc = String(count).padStart(8, '0');
+    }
     const response = computeResponse({
       username: this.authUsername(),
       password: this.opts.password,
@@ -819,17 +949,40 @@ export class SipUa extends EventEmitter {
     let attempt = build(initialAuth ?? null);
     let response = await this.sendRequestTransaction(attempt.raw, callId, attempt.cseq, 'REGISTER', { timeoutMs });
 
-    if (response.statusCode === 401 || response.statusCode === 407) {
-      const proxy = response.statusCode === 407;
+    const challengeFrom = (resp: SipMessage): { challenge: DigestChallenge; proxy: boolean } | null => {
+      const proxy = resp.statusCode === 407;
       const headerName = proxy ? 'proxy-authenticate' : 'www-authenticate';
-      const candidates = getHeaders(response, headerName);
+      const candidates = getHeaders(resp, headerName);
       const digestValue = candidates.find((v) => /digest/i.test(v)) ?? candidates[0] ?? null;
       const challenge = digestValue ? parseDigestChallenge(digestValue) : null;
-      if (challenge) {
-        this.authCache = { challenge, proxy };
-        const auth = this.makeAuthorization(challenge, proxy ? 'proxy-authorization' : 'authorization', 'REGISTER', uri);
-        attempt = build(auth);
-        response = await this.sendRequestTransaction(attempt.raw, callId, attempt.cseq, 'REGISTER', { timeoutMs });
+      return challenge ? { challenge, proxy } : null;
+    };
+
+    const attemptWithChallenge = async (resp: SipMessage): Promise<SipMessage | null> => {
+      const parsed = challengeFrom(resp);
+      if (!parsed) return null;
+      this.authCache = { challenge: parsed.challenge, proxy: parsed.proxy };
+      const auth = this.makeAuthorization(
+        parsed.challenge,
+        parsed.proxy ? 'proxy-authorization' : 'authorization',
+        'REGISTER',
+        uri,
+      );
+      attempt = build(auth);
+      return this.sendRequestTransaction(attempt.raw, callId, attempt.cseq, 'REGISTER', { timeoutMs });
+    };
+
+    if (response.statusCode === 401 || response.statusCode === 407) {
+      const authed = await attemptWithChallenge(response);
+      if (authed) response = authed;
+    }
+    // Stale nonce (RFC 7616 §3.4.3 / RFC 2617 stale=true): retry exactly
+    // once with the fresh nonce carried by this new 401/407 challenge.
+    if (response.statusCode === 401 || response.statusCode === 407) {
+      const parsed = challengeFrom(response);
+      if (parsed?.challenge.stale) {
+        const authed = await attemptWithChallenge(response);
+        if (authed) response = authed;
       }
     }
     return response.statusCode !== null ? { status: response.statusCode, response } : null;
@@ -871,7 +1024,7 @@ export class SipUa extends EventEmitter {
     this.optionsTimer = setInterval(() => {
       if (!this.started || !this.registered) return;
       void this.sendOptionsKeepalive().catch(() => undefined);
-    }, 60000);
+    }, this.optionsIntervalMs());
     this.optionsTimer.unref?.();
   }
 
@@ -933,6 +1086,7 @@ export class SipUa extends EventEmitter {
     this.clearOptionsTimer();
     this.clearRetryTimer();
     this.clearReconnectTimer();
+    this.clearKeepAliveTimer();
   }
 
   // ------------------------------------------------------- message handling
@@ -1097,7 +1251,7 @@ export class SipUa extends EventEmitter {
           // Retransmission of the original INVITE.
           if (existing.state === 'accepted' || existing.state === 'active') {
             if (existing.lastOkRaw) this.sendToRemote(existing.lastOkRaw, remote ?? existing.inviteRemote);
-          } else if (existing.state === 'ringing') {
+          } else if (existing.state === 'ringing' || existing.state === 'accepting') {
             if (existing.lastProvisionalRaw) this.sendToRemote(existing.lastProvisionalRaw, remote ?? existing.inviteRemote);
           }
           return;
@@ -1253,15 +1407,26 @@ export class SipUa extends EventEmitter {
     ctx.localRtpPort = localPort;
     ctx.remoteRtpAddress = sdp.connectionAddress;
     ctx.remoteRtpPort = sdp.audioPort;
+    if (sdp.connectionAddress && isPrivateOrLoopbackAddress(sdp.connectionAddress)) {
+      this.safeLog(
+        'warn',
+        `[sip] remote SDP address ${sdp.connectionAddress} is private/loopback; symmetric RTP learning will be used to reach the peer`,
+      );
+    }
     ctx.rtpSocket = rtpSocket;
     ctx.rtcpSocket = rtcpSocket;
     this.attachRtpSocket(ctx, rtpSocket);
     if (rtcpSocket) this.attachRtcpSocket(ctx, rtcpSocket);
 
     const rtpHost = this.effectiveContactHost();
+    // Advertised-port override: a "host:port" publicAddress advertises
+    // that port in the SDP m= line; the bound RTP socket/port is unchanged
+    // (session().localRtpPort still reports the bound port).
+    const pubParsed = this.opts.publicAddress ? parseHostPortValue(this.opts.publicAddress) : null;
+    const advertisedPort = pubParsed && pubParsed.port !== null ? pubParsed.port : localPort;
     const answerSdp = buildSdpAnswer({
       localAddress: rtpHost,
-      localPort,
+      localPort: advertisedPort,
       codec: selected.codec,
       telephoneEventPt: selected.telephoneEventPt,
       payloadType: selected.payloadType,
@@ -1325,7 +1490,11 @@ export class SipUa extends EventEmitter {
   private handleCancel(msg: SipMessage, remote: { address: string; port: number } | null): void {
     const callId = getHeader(msg, 'call-id');
     const ctx = this.call;
-    if (ctx && callId && ctx.callId === callId && ctx.state === 'ringing') {
+    if (ctx && callId && ctx.callId === callId && (ctx.state === 'ringing' || ctx.state === 'accepting')) {
+      // Pending INVITE transaction exists: 200 to CANCEL, 487 to INVITE.
+      // During 'accepting' the 200 OK has not been sent yet, so the CANCEL
+      // still applies; acceptCall() re-checks state after binding RTP and
+      // aborts (closing the freshly bound sockets).
       if (this.canRespond(msg)) {
         this.sendResponseForRequest(msg, 200, 'OK', { 'User-Agent': this.userAgent }, undefined, remote);
       }
@@ -1336,13 +1505,9 @@ export class SipUa extends EventEmitter {
       this.cleanupCall(ctx, 'cancelled');
       return;
     }
-    if (ctx && callId && ctx.callId === callId) {
-      // Already answered: acknowledge the CANCEL but the dialog stands.
-      if (this.canRespond(msg)) {
-        this.sendResponseForRequest(msg, 200, 'OK', { 'User-Agent': this.userAgent }, undefined, remote);
-      }
-      return;
-    }
+    // No pending INVITE transaction to cancel (unknown dialog, or the
+    // dialog is already confirmed/answered): RFC 3261 §9.2/§12.2 -> 481,
+    // and an established call is NOT torn down by a late CANCEL.
     if (this.canRespond(msg)) {
       this.sendResponseForRequest(msg, 481, reasonPhrase(481), {}, undefined, remote);
     }

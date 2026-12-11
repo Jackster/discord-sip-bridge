@@ -49,14 +49,19 @@ export function parseSipMessage(data: string | Buffer): SipMessage {
   };
   if (!raw || !raw.trim()) return msg;
 
+  // Tolerate leading CRLF(s) (e.g. RFC 5626 stream keepalives coalesced
+  // with a frame); msg.raw keeps the original input.
+  const text = raw.replace(/^(?:\r\n|\r|\n)+/, '');
+  if (!text.trim()) return msg;
+
   // Split head / body on the first blank line (\r\n\r\n or \n\n etc.).
-  const sep = /\r?\n\r?\n/.exec(raw);
+  const sep = /\r?\n\r?\n/.exec(text);
   let head: string;
   if (sep) {
-    head = raw.slice(0, sep.index);
-    msg.body = raw.slice(sep.index + sep[0].length);
+    head = text.slice(0, sep.index);
+    msg.body = text.slice(sep.index + sep[0].length);
   } else {
-    head = raw;
+    head = text;
     msg.body = '';
   }
 
@@ -107,6 +112,16 @@ export function parseSipMessage(data: string | Buffer): SipMessage {
     if (arr) arr.push(value);
     else msg.headers.set(name, [value]);
     lastName = name;
+  }
+
+  // Honour Content-Length (octets): truncate any surplus body bytes.
+  const clRaw = msg.headers.get('content-length')?.[0];
+  if (clRaw !== undefined) {
+    const cl = parseInt(clRaw, 10);
+    if (Number.isFinite(cl) && cl >= 0) {
+      const bodyBuf = Buffer.from(msg.body, 'utf8');
+      if (bodyBuf.length > cl) msg.body = bodyBuf.subarray(0, cl).toString('utf8');
+    }
   }
 
   return msg;

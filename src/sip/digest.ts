@@ -7,6 +7,7 @@ export interface DigestChallenge {
   qop?: string;
   algorithm?: string;
   opaque?: string;
+  stale?: boolean;
 }
 
 export function md5hex(s: string): string {
@@ -48,6 +49,8 @@ export function parseDigestChallenge(headerValue: string): DigestChallenge | nul
   if (algorithm !== undefined) challenge.algorithm = algorithm;
   const opaque = params.get('opaque');
   if (opaque !== undefined) challenge.opaque = opaque;
+  const stale = params.get('stale');
+  if (stale !== undefined) challenge.stale = stale.trim().toLowerCase() === 'true' || stale.trim() === '1';
   return challenge;
 }
 
