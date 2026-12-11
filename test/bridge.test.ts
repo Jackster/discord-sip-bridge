@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import type { VoiceConnection } from '@discordjs/voice';
-import { AudioBridge, SipAudioPort } from '../src/bridge/audio-bridge';
+import { AudioBridge, InboundGain, SipAudioPort } from '../src/bridge/audio-bridge';
 import { OpusCodec } from '../src/bridge/opus-codec';
 import { CodecKind, decodeAlaw, encodeAlaw, SILENCE_BYTE } from '../src/media/g711';
 import { buildRtp } from '../src/media/rtp';
@@ -155,6 +155,24 @@ test('bridge: SIP RTP in, Discord Opus in -> G.711 frames out; mute silences Dis
   assert.equal(voiceLost, false);
 
   await bridge.stop();
+});
+
+test('inbound gain: consistently quiet caller audio is boosted toward −20 dBFS, silence does not pump', () => {
+  const g = new InboundGain();
+  const quiet = sinePcm16(160, 8000, 440, 300); // peaks ≈ −41 dBFS
+  let last = quiet;
+  for (let f = 0; f < 400; f++) last = g.process(quiet); // 8s of frames
+  assert.ok(g.currentGainDb > 12, `expected substantial makeup gain, got ${g.currentGainDb.toFixed(1)} dB`);
+  assert.ok(rms(last) > rms(quiet) * 3, `expected boosted output, in=${rms(quiet).toFixed(0)} out=${rms(last).toFixed(0)}`);
+  const gainBeforeSilence = g.currentGainDb;
+  const silenceOut = g.process(new Int16Array(160));
+  assert.ok(silenceOut.every((s) => s === 0), 'silence stays silence');
+  assert.ok(Math.abs(g.currentGainDb - gainBeforeSilence) < 0.01, 'gain frozen during silence');
+  // Loud signal: gain must not go negative (never cuts, only boosts quiet).
+  const loud = new InboundGain();
+  const loudFrame = sinePcm16(160, 8000, 440, 20000);
+  for (let f = 0; f < 50; f++) loud.process(loudFrame);
+  assert.ok(loud.currentGainDb >= 0 && loud.currentGainDb < 1, `loud input stays near unity, got ${loud.currentGainDb}`);
 });
 
 test('opus: wasm and native backends cross-decode each other', async () => {

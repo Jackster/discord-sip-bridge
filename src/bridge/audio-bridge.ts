@@ -122,6 +122,7 @@ export class AudioBridge {
   private outResampler: PolyphaseResampler | null = null;
   private inAccum: Int16Array = new Int16Array(0);
   private outAccum: Int16Array = new Int16Array(0);
+  private readonly inboundGain = new InboundGain();
   private dtmfPcmQueue: Int16Array[] = [];
 
   private readonly stats = {
@@ -192,15 +193,11 @@ export class AudioBridge {
     });
     this.wireReceiver();
     this.wireConnectionLifecycle();
-    // Start the scheduler BEFORE awaiting Playing: the player only reaches
-    // Playing once frames flow into it, so awaiting first would deadlock-wait
-    // the full timeout (live-verified bug).
-    this.scheduler.start();
-    // Wait for the voice connection to become Ready BEFORE subscribing+playing:
-    // pre-Ready, the player drains frames into the void, which burns its
-    // silence padding and kills the resource at the Ready transition
-    // (live-verified on every call). Ringing frames buffered in the master
-    // stream meanwhile are bounded by writePacket's backpressure guard.
+    // Wait for the voice connection to become Ready BEFORE attaching/playing
+    // the player AND before starting the tick: pre-Ready, the player drains
+    // frames into the void (killing the resource at the Ready transition),
+    // and tick-written ring frames only overflow the master buffer
+    // (live-verified: ~160 dropped output frames + idle-at-Ready every call).
     const connState = (connection as { state?: { status?: string } }).state;
     if (connState && connState.status !== VoiceConnectionStatus.Ready) {
       try {
@@ -215,6 +212,10 @@ export class AudioBridge {
     this.primeOutput();
     connection.subscribe(this.player);
     this.player.play(resource);
+    // Start the scheduler BEFORE awaiting Playing: the player only reaches
+    // Playing once frames flow into it, so awaiting first would deadlock-wait
+    // the full timeout (live-verified bug).
+    this.scheduler.start();
     try {
       await entersState(this.player, AudioPlayerStatus.Playing, 5000);
     } catch {
@@ -252,6 +253,7 @@ export class AudioBridge {
     this.maxDecodedEnergy = 0;
     this.inAccum = new Int16Array(0);
     this.outAccum = new Int16Array(0);
+    this.inboundGain.reset();
     this.dtmfPcmQueue = [];
     this.mixer.reset();
     this.jitter.reset();
@@ -313,6 +315,7 @@ export class AudioBridge {
       'sipToDiscord.bufferDepth': this.jitter.depth(),
       'sipToDiscord.framesSentToDiscord': this.stats.sipToDiscordFrames,
       'sipToDiscord.maxDecodedEnergy': Math.round(this.maxDecodedEnergy),
+      'sipToDiscord.inputGainDb': Math.round(this.inboundGain.currentGainDb * 10) / 10,
       'discordToSip.framesSentToSip': this.stats.discordToSipFrames,
       'discordToSip.mixerPeak': num(m.peak),
       'discordToSip.mixerRms': num(m.rms),
@@ -568,7 +571,10 @@ export class AudioBridge {
         pcm = new Int16Array(Math.round(codec.sampleRate * 0.02));
       }
     }
-    const pcm48 = this.inResampler.process(pcm);
+    // Slow makeup gain for consistently-quiet caller audio (live-measured
+    // peaks ≈ −40 dBFS from this provider); measured energy above stays pre-gain.
+    const gained = this.inboundGain.process(pcm);
+    const pcm48 = this.inResampler.process(gained);
     if (pcm48.length > 0) {
       const merged = new Int16Array(this.inAccum.length + pcm48.length);
       merged.set(this.inAccum, 0);
@@ -614,6 +620,52 @@ export class AudioBridge {
       this.deps.metrics.inc('rtp.packetsSent');
     }
     this.stats.discordToSipFrames++;
+  }
+}
+
+/**
+ * Slow inbound makeup gain for the SIP→Discord direction (M9 follow-up).
+ * Live measurement showed provider audio arriving very quiet (max decoded
+ * frame energy ≈ −40 dBFS peaks) with no gain stage on this path — the mixer
+ * AGC only covers Discord→SIP. This boosts consistently-quiet inputs toward
+ * −20 dBFS RMS with a slow attack (5%/frame), clamped to [0, +18] dB (never
+ * cuts), through a soft knee at 0.9 FS so transients saturate smoothly
+ * instead of hard-clipping. Silence freezes the gain (no pumping).
+ */
+export class InboundGain {
+  private gainDb = 0;
+
+  get currentGainDb(): number {
+    return this.gainDb;
+  }
+
+  reset(): void {
+    this.gainDb = 0;
+  }
+
+  process(pcm: Int16Array): Int16Array {
+    if (pcm.length === 0) return pcm;
+    let sumSq = 0;
+    for (const s of pcm) sumSq += s * s;
+    const rms = Math.sqrt(sumSq / pcm.length);
+    if (rms > 20) {
+      const rmsDb = 20 * Math.log10(rms / 32768);
+      const targetDb = Math.min(18, Math.max(0, -20 - rmsDb));
+      this.gainDb += (targetDb - this.gainDb) * 0.05;
+    }
+    if (this.gainDb < 0.05) return pcm;
+    const g = 10 ** (this.gainDb / 20);
+    const knee = 0.9 * 32767;
+    const out = new Int16Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) {
+      const v = pcm[i] * g;
+      const a = Math.abs(v);
+      out[i] =
+        a <= knee
+          ? Math.round(v)
+          : Math.round(Math.sign(v) * (knee + (32767 - knee) * Math.tanh((a - knee) / (32767 - knee))));
+    }
+    return out;
   }
 }
 
