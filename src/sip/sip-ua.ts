@@ -1426,6 +1426,16 @@ export class SipUa extends EventEmitter {
         `[sip] remote SDP address ${sdp.connectionAddress} is private/loopback; symmetric RTP learning will be used to reach the peer`,
       );
     }
+    this.safeLog(
+      'info',
+      `[sip] call media negotiated: codec=${selected.codec} pt=${selected.payloadType} proto=${sdp.audioProto ?? 'RTP/AVP'} remote=${sdp.connectionAddress ?? '?'}:${sdp.audioPort ?? '?'} localRtp:${localPort}`,
+    );
+    if (sdp.audioProto && /SAVP/i.test(sdp.audioProto)) {
+      this.safeLog(
+        'warn',
+        '[sip] provider offered SRTP (RTP/SAVP): encrypted media is NOT supported yet — caller audio will be unintelligible despite arriving. Plain-RTP accounts/providers work; see docs/MILESTONES.md.',
+      );
+    }
     ctx.rtpSocket = rtpSocket;
     ctx.rtcpSocket = rtcpSocket;
     this.attachRtpSocket(ctx, rtpSocket);
