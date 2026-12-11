@@ -83,6 +83,10 @@ export class CallController {
     return this.ua?.isRegistered() ?? false;
   }
 
+  private isRinging(): boolean {
+    return this.state === 'RINGING';
+  }
+
   callSummary(): CallSummary | null {
     return this.summary;
   }
@@ -345,7 +349,8 @@ export class CallController {
     }, ringSeconds * 1000);
     this.ringTimer.unref?.();
 
-    if (profile.autoAnswer) {
+    // Guard on RINGING: a manual answer may have raced ahead while joining.
+    if (profile.autoAnswer && this.isRinging()) {
       const humans = voiceChannel.members.filter((m) => m.id !== client.user!.id).size;
       if (humans > 0 || profile.answerWhenEmpty) {
         logger.info('Auto-answering incoming call');
@@ -399,7 +404,7 @@ export class CallController {
     }
     this.setState('ACTIVE');
     this.deps.metrics.inc('calls.answered');
-    this.deps.logger.info('Bidirectional audio bridge active');
+    // ('Bidirectional audio bridge active' is logged by AudioBridge.goLive.)
     await this.updateNotification('active');
     this.durationTimer = setInterval(() => {
       void this.updateNotification('active');

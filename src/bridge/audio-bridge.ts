@@ -71,6 +71,8 @@ export class AudioBridge {
   private liveSinceMs = 0;
   private warnedNoRtp = false;
   private readyLogged = false;
+  /** Users with a live receiver subscription (avoids duplicate listeners). */
+  private subscribedUsers = new Set<string>();
 
   private readonly ringPcm = ukRingTone48();
   private ringPos = 0;
@@ -94,15 +96,18 @@ export class AudioBridge {
     const resource = createAudioResource(this.output, { inputType: StreamType.Opus });
     connection.subscribe(this.player);
     this.player.play(resource);
+    this.wireReceiver();
+    this.wireConnectionLifecycle();
+    // Start the tick BEFORE awaiting Playing: the player only reaches Playing
+    // once frames flow into it, so awaiting first deadlock-waits the full
+    // timeout (live-verified bug: 5s delay + silent Discord playback).
+    this.startTick();
     try {
       await entersState(this.player, AudioPlayerStatus.Playing, 5000);
     } catch {
       this.deps.logger.warn('Discord audio player did not reach Playing within 5s (continuing)');
     }
-    this.wireReceiver();
-    this.wireConnectionLifecycle();
-    this.startTick();
-    this.deps.logger.info('Discord voice connected; playing ringing tone');
+    this.deps.logger.info('Discord voice output stream started');
   }
 
   /** Switch the bridge from ring tone to live SIP audio. */
@@ -150,6 +155,7 @@ export class AudioBridge {
     this.voiceLostTimer = null;
     this.mixer.reset();
     this.jitter.reset();
+    this.subscribedUsers.clear();
     this.dtmfFrames = [];
     this.codec?.dispose();
     this.codec = null;
@@ -173,6 +179,10 @@ export class AudioBridge {
     receiver.speaking.on('start', (userId: string) => {
       if (this.mode === 'stopped') return;
       if (this.deps.isIgnoredUser(userId)) return;
+      // receiver.subscribe() returns the EXISTING stream for already-subscribed
+      // users — attaching listeners again would duplicate decoding/mixing and
+      // leak listeners (live-verified MaxListenersExceededWarning).
+      if (this.subscribedUsers.has(userId)) return;
       let stream;
       try {
         // @discordjs/voice 0.19+: subscriptions always yield Opus packets (DAVE-decrypted).
@@ -181,6 +191,7 @@ export class AudioBridge {
         logger.debug(`Failed to subscribe to Discord user ${userId}: ${(err as Error).message}`);
         return;
       }
+      this.subscribedUsers.add(userId);
       this.mixer.addInput(userId);
       stream.on('data', (opusPacket: Buffer) => {
         if (this.mode !== 'live' || !this.codec) return;
@@ -192,7 +203,10 @@ export class AudioBridge {
           /* malformed packet: drop */
         }
       });
-      const cleanup = () => this.mixer.removeInput(userId);
+      const cleanup = () => {
+        this.subscribedUsers.delete(userId);
+        this.mixer.removeInput(userId);
+      };
       stream.on('end', cleanup);
       stream.on('error', cleanup);
     });
