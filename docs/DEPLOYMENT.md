@@ -80,6 +80,14 @@ Everything else defaults sensibly (`SIP_PORT=5060`, `SIP_TRANSPORT=udp`,
 `DISCORD_GUILD_ID` is strongly recommended (below). Optional extras are all
 documented in `.env.example`. **Never commit a filled `.env`.**
 
+Codec/HD-voice options (M9, all optional with sane defaults):
+`SIP_CODEC_PREFERENCE` (default `opus,g722,pcma,pcmu` — only codecs your
+provider actually offers are ever selected; check the
+`[sip] call media negotiated` log line per call), `SIP_OPUS_BITRATE` (32000),
+`DISCORD_OPUS_BITRATE` (96000), `DISCORD_OPUS_COMPLEXITY` (9), `DISCORD_VOICE_MONO`
+(off; experimental). `/sip audio-stats` in Discord shows per-direction pipeline
+health (jitter loss split, mixer clipping, scheduler lateness).
+
 ## Guild binding (who may configure the bot)
 
 The bot must only be administrable from **one authorised Discord server**:

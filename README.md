@@ -131,6 +131,8 @@ into it.
 | `SIP_DISPLAY_NAME` | | `Discord Phone` | Caller-ID name presented on registration |
 | `SIP_REGISTER_INTERVAL` | | `300` | Registration expiry requested (seconds) |
 | `SIP_KEEPALIVE_INTERVAL` | | `30` | TCP/TLS CRLF ping + OPTIONS keepalive cadence (seconds) |
+| `SIP_CODEC_PREFERENCE` | | `opus,g722,pcma,pcmu` | Codec negotiation order (most preferred first). Only codecs the provider actually offers in SDP **and** this bot implements can be selected; the negotiated codec is logged per call |
+| `SIP_OPUS_BITRATE` | | `32000` | Bitrate for SIP-bound Opus when an Opus session is negotiated |
 | `SIP_LOCAL_PORT` | | `5060` | Local signalling bind port (UDP; source port for TCP/TLS) |
 | `RTP_PORT_MIN` / `RTP_PORT_MAX` | | `10000` / `10010` | Media (RTP) bind range — see *Single-port hosts* |
 | `SIP_PUBLIC_ADDRESS` | | — | Advertised public `host` or `host:port` for NAT/hosted setups |
@@ -138,6 +140,9 @@ into it.
 | `LOG_LEVEL` | | `info` | `error` / `warn` / `info` / `debug` |
 | `CONFIG_PATH` | | `./data/config.json` | Persistent Discord-managed config file |
 | `OPUS_BACKEND` | | `wasm` | `wasm` (default) or `native` fallback — see architecture doc |
+| `DISCORD_OPUS_BITRATE` | | `96000` | Discord-bound Opus encoder bitrate (raise/lower freely; 64k–128k all sane) |
+| `DISCORD_OPUS_COMPLEXITY` | | `9` | Discord Opus encoder complexity 0–10 (higher = better quality, more CPU) |
+| `DISCORD_VOICE_MONO` | | off | **Experimental:** encode Discord-bound audio as mono instead of stereo. Default (stereo) is the safe choice; only enable if you are testing |
 
 ### Single-port hosts (e.g. Wispbyte free tier)
 
@@ -242,6 +247,7 @@ instantly.
 |---|---|
 | `/sip setup` | Interactive setup wizard (see above) |
 | `/sip status` | SIP/Discord status, channels, live metrics (RTP counts, loss, memory, CPU) |
+| `/sip audio-stats` | Per-direction audio pipeline statistics: negotiated codec/rate, jitter-buffer loss/late/overflow split, target delay, mixer peak/RMS/clipping, scheduler lateness (no audio content, no identifiers) |
 | `/sip register` | Register (or re-register) the SIP account now |
 | `/sip unregister` | Disconnect the SIP account |
 | `/sip test` | Run the full diagnostic report in Discord (ephemeral) |
@@ -380,8 +386,15 @@ Further reading:
 
 - **No SRTP:** providers that *mandate* SRTP media (some trunking products)
   will negotiate signalling but media won't be intelligible. Plain-RTP
-  accounts/providers (including TLS-signalled ones that accept a plain-RTP
-  answer) work fully.
+  accounts/providers work fully. (If a provider offers `RTP/SAVP` but accepts
+  a plain `RTP/AVP` answer — as some do — media flows unencrypted as usual;
+  the log's `call media negotiated` line shows exactly what was settled.)
+- **HD codecs (G.722 / SIP Opus)** are implemented and automated-test verified
+  (G.722 is bit-exact against ITU conformance vectors), with preference
+  Opus → G.722 → PCMA → PCMU. Whether a given call actually negotiates HD
+  depends on the provider *offering* it in SDP for your account/route — check
+  the `[sip] call media negotiated` log line. Not yet live-verified against a
+  provider offering HD (see `docs/MILESTONES.md` M9).
 - **One call at a time** by design; concurrent callers get `486 Busy`.
 - **Outbound telephone calls** are not implemented yet (architecture allows adding).
 - SIP over TCP/TLS, IPv4 only, no DNS SRV, no UDP client-transaction retransmission.
