@@ -59,8 +59,14 @@ const FRAME_SAMPLES_48K = 960;
 const TICK_MS = 20;
 /** Comfort-noise payload type (RFC 3389 static PT 13) — never treated as audio. */
 const COMFORT_NOISE_PT = 13;
-/** Output cushion primed before play and after resource recreation (~200 ms). */
-const PRIME_FRAMES = 10;
+/**
+ * Output cushion primed before play and after resource recreation.
+ * Keep SMALL: at equal producer/consumer rates a primed cushion persists
+ * forever as added one-way latency (live-measured: 10 frames = 200 ms of
+ * caller→Discord delay). 3 frames (60 ms) covers startup phase alignment;
+ * rarer stalls recover via recreate-on-idle instead of permanent death.
+ */
+const PRIME_FRAMES = 3;
 /** Drop output frames beyond this many buffered packets (backpressure bound). */
 const MAX_OUTPUT_PACKETS_BUFFERED = 64;
 
@@ -454,7 +460,7 @@ export class AudioBridge {
     });
   }
 
-  /** Push ~200ms of frames into the output so the player never polls an empty stream. */
+  /** Push cushion frames into the output so the player never polls an empty stream. */
   private primeOutput(frames = PRIME_FRAMES): void {
     for (let i = 0; i < frames; i++) {
       if (this.mode === 'ringing') this.pushRingFrame();
