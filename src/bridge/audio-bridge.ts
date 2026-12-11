@@ -72,7 +72,12 @@ export class AudioBridge {
   private dtmfFrames: Buffer[] = [];
   private liveSinceMs = 0;
   private warnedNoRtp = false;
+  private warnedSilentRtp = false;
+  private firstRtpLogged = false;
+  private firstAudioLogged = false;
+  private maxDecodedEnergy = 0;
   private readyLogged = false;
+  private playingLogged = false;
   /** Users with a live receiver subscription (avoids duplicate listeners). */
   private subscribedUsers = new Set<string>();
 
@@ -106,6 +111,12 @@ export class AudioBridge {
         this.deps.logger.warn(`Discord audio player restart failed: ${(err as Error).message}`);
       }
     });
+    this.player.on('stateChange', (_oldState, newState) => {
+      if (newState.status === AudioPlayerStatus.Playing && !this.playingLogged) {
+        this.playingLogged = true;
+        this.deps.logger.info('Discord audio player is now Playing');
+      }
+    });
     const resource = createAudioResource(this.output, { inputType: StreamType.Opus });
     this.resource = resource;
     // Prime a cushion BEFORE play: the player polls the stream every 20ms and
@@ -135,6 +146,10 @@ export class AudioBridge {
       this.mode = 'live';
       this.liveSinceMs = Date.now();
       this.warnedNoRtp = false;
+      this.warnedSilentRtp = false;
+      this.firstRtpLogged = false;
+      this.firstAudioLogged = false;
+      this.maxDecodedEnergy = 0;
       this.mixer.reset();
       this.jitter.reset();
       this.deps.logger.info('Bidirectional audio bridge active');
@@ -156,6 +171,12 @@ export class AudioBridge {
       payload: parsed.payload,
     });
     this.deps.metrics.inc('rtp.packetsReceived');
+    if (!this.firstRtpLogged) {
+      this.firstRtpLogged = true;
+      this.deps.logger.info(
+        `First caller RTP packet received (payloadType=${parsed.header.payloadType}, payloadBytes=${parsed.payload.length}, seq=${parsed.header.sequenceNumber})`,
+      );
+    }
   }
 
   /** Queue in-band DTMF tones (used when RFC 2833 was not negotiated). */
@@ -303,6 +324,21 @@ export class AudioBridge {
             '(NAT/firewall or wrong advertised RTP destination). Check /sip status counters and docs/DEPLOYMENT.md "Ports".',
         );
       }
+      if (
+        this.mode === 'live' &&
+        !this.warnedSilentRtp &&
+        this.liveSinceMs > 0 &&
+        Date.now() - this.liveSinceMs > 6000 &&
+        this.deps.metrics.get('rtp.packetsReceived') > 200 &&
+        this.maxDecodedEnergy < 80
+      ) {
+        this.warnedSilentRtp = true;
+        this.deps.logger.warn(
+          `Caller RTP is arriving (${this.deps.metrics.get('rtp.packetsReceived')} packets) but decoded audio is silent ` +
+            `(max frame energy ${Math.round(this.maxDecodedEnergy)}). Causes: provider sending comfort-noise/silence, ` +
+            'wrong codec negotiated vs actual media, or muted caller feed (/call unmute caller).',
+        );
+      }
     } catch (err) {
       this.deps.logger.warn(`Audio bridge tick error: ${(err as Error).message}`);
     }
@@ -333,7 +369,16 @@ export class AudioBridge {
     if (session && !this.mutedCaller) {
       const payload = this.jitter.pull();
       if (payload && payload.length > 0) {
-        samples48 = upsample8to48(decodeG711(payload, session.codec));
+        const decoded = decodeG711(payload, session.codec);
+        let energy = 0;
+        for (const s of decoded) energy += Math.abs(s);
+        energy = decoded.length > 0 ? energy / decoded.length : 0;
+        if (energy > this.maxDecodedEnergy) this.maxDecodedEnergy = energy;
+        if (energy > 80 && !this.firstAudioLogged) {
+          this.firstAudioLogged = true;
+          this.deps.logger.info('Caller audio decoded (first non-silent frame) — SIP->Discord path is live up to the player');
+        }
+        samples48 = upsample8to48(decoded);
       }
     } else {
       this.jitter.pull(); // drain one slot per tick to keep the buffer bounded
