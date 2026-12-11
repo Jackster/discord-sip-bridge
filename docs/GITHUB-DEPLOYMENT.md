@@ -516,3 +516,13 @@ git-pull prompt](https://wispbyte.com/community/t/815c82d2-e07b-4829-8c5e-13733b
 Third-party: [bot-hosting.net free-host comparison (checked 30 Nov 2026)](https://bot-hosting.net/blog/best-free-discord-bot-hosting) ·
 [Yolks nodejs/22 Dockerfile (upstream)](https://raw.githubusercontent.com/parkervcp/yolks/master/nodejs/22/Dockerfile) ·
 [free-plan walkthrough, Jan 2026](https://rendoumi.com/posts/20260101-wispbyte.com_vless_trojan)
+
+---
+
+## Addendum (2026-12-11, live test)
+
+First live GitHub-clone boot: clone succeeded and `npm install` ran (91 packages incl. optional native Opus from the repo manifest), but the ZIP-oriented startup `sh start.sh` failed with "cannot open start.sh" because start.sh previously existed only inside the deployment ZIP. Fix shipped same day: `start.sh` is now committed at the repo root and is the single source used by both the ZIP and clones; it builds `dist/` from TypeScript when absent (local tsc, else global tsc from the Yolks image, else a full install). The unified startup command for both paths is now:
+
+    npm install --omit=dev --no-audit --no-fund && sh start.sh
+
+Note the clone-path install includes the optional native Opus package (repo manifest) — harmless but slower; the ZIP path (83 KiB, production manifest) remains the leaner install (32 packages, 0 audit vulns).

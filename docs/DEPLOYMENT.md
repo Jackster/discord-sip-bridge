@@ -37,9 +37,11 @@ Linux container, custom panel, `/home/container`). Runtime requirement:
    - Recommended: `DISCORD_GUILD_ID=<your server's ID>` — hard-binds the bot to
      that one Discord server (see "Guild binding" below).
    - Single-port setups: see "Ports" below before starting.
-4. **Start the bot.** Panel startup command:
-   - From the deployment ZIP (prebuilt `dist/` included):
+4. **Start the bot.** Panel startup command (same for ZIP and GitHub clone —
+   `start.sh` is committed at the repo root and builds `dist/` from TypeScript
+   on first boot if it is absent, e.g. after a fresh clone):
      `npm install --omit=dev --no-audit --no-fund && sh start.sh`
+   - From the deployment ZIP (prebuilt `dist/` included) that is all you need.
      The production manifest deliberately excludes the native Opus package
      (WASM backend is primary; `npm audit` on the deploy lockfile: **0
      vulnerabilities**). ⚠️ Do **not** add `--omit=optional` — that also
@@ -48,9 +50,9 @@ Linux container, custom panel, `/home/container`). Runtime requirement:
      @discordjs/opus@0.11.0` and set `OPUS_BACKEND=native`.
    - From a repo checkout (needs the `typescript` devDependency):
      `npm install --no-audit --no-fund && npm run build && npm start`
-   First install downloads native prebuilds for `linux-x64/arm64`; on the free
-   tier it can take a minute. If the panel runs `npm install` itself, drop the
-   install part of the command.
+   First boot may take a minute on the free tier (dependency install, plus a
+   TypeScript build on fresh clones). If the panel runs `npm install` itself,
+   drop the install part of the command.
 5. **In Discord, run `/sip setup`** and complete the wizard: pick the voice
    channel, the notification text channel, authorised roles, manual answering,
    ring timeout. Save. (This is also the moment the bot binds itself to that
