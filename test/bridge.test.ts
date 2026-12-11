@@ -173,6 +173,17 @@ test('inbound gain: consistently quiet caller audio is boosted toward −20 dBFS
   const loudFrame = sinePcm16(160, 8000, 440, 20000);
   for (let f = 0; f < 50; f++) loud.process(loudFrame);
   assert.ok(loud.currentGainDb >= 0 && loud.currentGainDb < 1, `loud input stays near unity, got ${loud.currentGainDb}`);
+  // Quiet-then-loud: peak cap prevents the wound-up gain from saturating a
+  // loud transient (live-measured distortion cause at +16.4 dB).
+  const g2 = new InboundGain();
+  for (let f = 0; f < 400; f++) g2.process(quiet);
+  assert.ok(g2.currentGainDb > 12, `precondition: gain wound up, got ${g2.currentGainDb.toFixed(1)}`);
+  const loudOut = g2.process(sinePcm16(160, 8000, 440, 20000));
+  const peakOut = Math.max(...Array.from(loudOut, (s) => Math.abs(s)));
+  assert.ok(peakOut <= 0.98 * 32767, `loud transient must stay under FS after gain, peak=${peakOut}`);
+  // And gain releases quickly toward the loud target instead of staying wound up.
+  for (let f = 0; f < 30; f++) g2.process(loudFrame);
+  assert.ok(g2.currentGainDb < 6, `gain should release fast on loud input, got ${g2.currentGainDb.toFixed(1)}`);
 });
 
 test('opus: wasm and native backends cross-decode each other', async () => {

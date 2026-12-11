@@ -92,7 +92,9 @@ export class AudioBridge {
   /** Discord-bound Opus encoder/decoder pair (encoder used; decoder unused — per-speaker decoders below). */
   private codec: OpusCodec | null = null;
   private readonly mixer = new AudioMixer();
-  private readonly jitter = new JitterBuffer({ capacity: 12 });
+  // Capacity 24 absorbs throttle-stall bursts (live: overflow drops at 12);
+  // steady-state depth still follows the adaptive playout target (40–80 ms).
+  private readonly jitter = new JitterBuffer({ capacity: 24 });
   /** Master packet stream (object mode: one item == one Opus packet). */
   private readonly output = new PassThrough({ objectMode: true });
   private playerStream: PassThrough | null = null;
@@ -561,7 +563,7 @@ export class AudioBridge {
       pcm = new Int16Array(Math.round(codec.sampleRate * 0.02));
     } else {
       // Resync discard if tick drift saturated the buffer (audible as a tiny skip).
-      while (this.jitter.depth() > 10) this.jitter.pull();
+      while (this.jitter.depth() > 16) this.jitter.pull();
       const payload = this.jitter.pull();
       if (payload && payload.length > 0) {
         pcm = codec.decode(payload);
@@ -652,15 +654,31 @@ export class InboundGain {
   process(pcm: Int16Array): Int16Array {
     if (pcm.length === 0) return pcm;
     let sumSq = 0;
-    for (const s of pcm) sumSq += s * s;
+    let peak = 0;
+    for (const s of pcm) {
+      sumSq += s * s;
+      const a = Math.abs(s);
+      if (a > peak) peak = a;
+    }
     const rms = Math.sqrt(sumSq / pcm.length);
     if (rms > 20) {
       const rmsDb = 20 * Math.log10(rms / 32768);
       const targetDb = Math.min(18, Math.max(0, -20 - rmsDb));
-      this.gainDb += (targetDb - this.gainDb) * 0.05;
+      // Asymmetric smoothing: boost slowly (attack 5%/frame), release fast
+      // (25%/frame) so a loud passage right after a quiet one is not blasted
+      // through +16 dB of saturation (live-measured distortion cause).
+      const rate = targetDb > this.gainDb ? 0.05 : 0.25;
+      this.gainDb += (targetDb - this.gainDb) * rate;
     }
     if (this.gainDb < 0.05) return pcm;
-    const g = 10 ** (this.gainDb / 20);
+    let g = 10 ** (this.gainDb / 20);
+    // Per-frame peak cap: never let this frame exceed 0.95 FS after gain, so
+    // loud transients ride under the knee instead of saturating through it.
+    if (peak > 0) {
+      const peakCap = (0.95 * 32767) / peak;
+      if (peakCap < g) g = peakCap;
+    }
+    if (g <= 1.001) return pcm;
     const knee = 0.9 * 32767;
     const out = new Int16Array(pcm.length);
     for (let i = 0; i < pcm.length; i++) {
