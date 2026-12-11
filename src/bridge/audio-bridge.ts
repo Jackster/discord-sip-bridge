@@ -8,20 +8,30 @@ import {
   createAudioResource,
   entersState,
 } from '@discordjs/voice';
-import { decodeG711, encodeG711, generateSilenceG711, CodecKind } from '../media/g711';
-import { downsample48to8, upsample8to48 } from '../media/resample';
+import { PolyphaseResampler } from '../media/resample';
 import { AudioMixer } from '../media/mixer';
 import { JitterBuffer } from '../media/jitter-buffer';
 import { parseRtp } from '../media/rtp';
-import { generateDtmfSequence } from '../media/dtmf';
+import { generateDtmfPcmSequence } from '../media/dtmf';
 import { pcm16ToStereoBuffer, silenceFrame48, ukRingTone48 } from '../media/tones';
-import { OpusCodec } from './opus-codec';
+import { DeadlineScheduler } from '../media/scheduler';
+import { createSipCodec, type AudioCodec, type CodecName } from '../media/codec';
+import { OpusCodec, OpusDecoderInstance } from './opus-codec';
 import type { Logger } from '../util/logger';
 import type { Metrics } from '../core/metrics';
 
 /** Structural view of the SIP UA used by the bridge (keeps bridge testable with a fake). */
+export interface SipSessionView {
+  codecName: CodecName;
+  payloadType: number;
+  telephoneEventPt: number | null;
+  sampleRate: number;
+  rtpClockRate: number;
+  channels: number;
+}
+
 export interface SipAudioPort {
-  session(): { codec: CodecKind; payloadType: number; telephoneEventPt: number | null } | null;
+  session(): SipSessionView | null;
   sendEncodedFrame(payload: Buffer): void;
   sendDtmf(digit: string): Promise<boolean>;
 }
@@ -34,55 +44,62 @@ export interface BridgeDeps {
   /** True for the bot itself and other bots (their audio is ignored by default). */
   isIgnoredUser: (userId: string) => boolean;
   onVoiceLost: () => void;
+  /** Discord-bound Opus encoder settings (M9 Phase D). */
+  discordOpusBitrate?: number;
+  discordOpusComplexity?: number;
+  /** Encode Discord-bound audio as mono instead of stereo (default false). */
+  discordVoiceMono?: boolean;
+  /** SIP-bound Opus bitrate when an Opus session is negotiated. */
+  sipOpusBitrate?: number;
 }
 
 type BridgeMode = 'ringing' | 'live' | 'stopped';
 
 const FRAME_SAMPLES_48K = 960;
 const TICK_MS = 20;
+/** Comfort-noise payload type (RFC 3389 static PT 13) — never treated as audio. */
+const COMFORT_NOISE_PT = 13;
+/** Output cushion primed before play and after resource recreation (~200 ms). */
+const PRIME_FRAMES = 10;
+/** Drop output frames beyond this many buffered packets (backpressure bound). */
+const MAX_OUTPUT_PACKETS_BUFFERED = 64;
 
 /**
  * Bidirectional audio bridge between one SIP call and one Discord voice
- * connection (spec §8). A single 20 ms tick drives both directions so
- * queues stay bounded and latency is predictable:
- *   SIP RTP -> jitter buffer -> G.711 decode -> 8k->48k -> Opus -> Discord
- *   Discord users -> Opus decode -> shared mixer (48k mono) -> 48k->8k
- *     -> G.711 encode -> SIP RTP (one stream, many speakers)
- * Ringing mode plays the locally generated UK ring tone into the same
- * output stream; goLive() transparently switches the source to SIP audio.
+ * connection (M9 rewrite):
+ *   SIP RTP → adaptive jitter buffer → SIP codec decode → polyphase resample
+ *     to 48 kHz → packetised 20 ms frames → Opus encode → Discord (object-mode
+ *     packet stream; one stream item == one Opus packet, always)
+ *   Discord users → PER-SPEAKER Opus decoders (independent state) → shared
+ *     mixer (soft limiter) → polyphase resample to the SIP codec rate →
+ *     SIP codec encode → RTP (timestamps from the negotiated RTP clock)
+ *
+ * Scheduling is deadline-based (DeadlineScheduler): missed deadlines are
+ * skipped/resynced, never burst-caught-up. The Discord output is a master
+ * object-mode stream piped into a disposable per-resource stream, because
+ * @discordjs/voice destroys a resource's underlying stream on every state
+ * change away from it (verified in library source) — the master must never
+ * be handed to the library directly.
  */
 export class AudioBridge {
   private readonly deps: BridgeDeps;
-  /** Created asynchronously in startRinging() (WASM init); null until then. */
+  /** Discord-bound Opus encoder/decoder pair (encoder used; decoder unused — per-speaker decoders below). */
   private codec: OpusCodec | null = null;
   private readonly mixer = new AudioMixer();
-  // Capacity 12 (240ms) instead of the 5-packet default: on a 35%-CPU container
-  // the 20ms tick drifts late vs the RTP arrival rate, saturating a small
-  // buffer and converting drift into packet loss (live: ~27% jitter loss at
-  // capacity 5, depth pinned at 4-5). Excess beyond 10 is discarded per tick
-  // in pushSipAudioToDiscord() so latency stays bounded.
   private readonly jitter = new JitterBuffer({ capacity: 12 });
-  /**
-   * Master output stream: the tick writes Opus frames here; a per-resource
-   * PassThrough piped from it is what the voice library actually plays.
-   * NEVER hand the master stream to createAudioResource: @discordjs/voice
-   * destroys the resource's playStream on every state change away from it
-   * (verified in library source), which would kill our only output forever.
-   */
-  private readonly output = new PassThrough();
+  /** Master packet stream (object mode: one item == one Opus packet). */
+  private readonly output = new PassThrough({ objectMode: true });
   private playerStream: PassThrough | null = null;
   private readonly player = createAudioPlayer();
-  /** The current output resource (recreated fresh whenever the player idles). */
   private resource: ReturnType<typeof createAudioResource> | null = null;
   private mode: BridgeMode = 'ringing';
-  private tickTimer: NodeJS.Timeout | null = null;
+  private readonly scheduler = new DeadlineScheduler(TICK_MS, () => this.tick());
   private voiceLostTimer: NodeJS.Timeout | null = null;
   private intentionalLeave = false;
   private lastJitterLost = 0;
 
   mutedCaller = false;
   mutedDiscord = false;
-  private dtmfFrames: Buffer[] = [];
   private liveSinceMs = 0;
   private warnedNoRtp = false;
   private warnedSilentRtp = false;
@@ -93,6 +110,25 @@ export class AudioBridge {
   private playingLogged = false;
   /** Users with a live receiver subscription (avoids duplicate listeners). */
   private subscribedUsers = new Set<string>();
+  /** Per-speaker independent Opus decoders (M9 B1) with serialised decode chains. */
+  private decoders = new Map<
+    string,
+    { decoder: Promise<OpusDecoderInstance> | null; chain: Promise<void> }
+  >();
+
+  /** Per-call SIP codec + resamplers (created in goLive from the negotiated session). */
+  private sipCodec: AudioCodec | null = null;
+  private inResampler: PolyphaseResampler | null = null;
+  private outResampler: PolyphaseResampler | null = null;
+  private inAccum: Int16Array = new Int16Array(0);
+  private outAccum: Int16Array = new Int16Array(0);
+  private dtmfPcmQueue: Int16Array[] = [];
+
+  private readonly stats = {
+    sipToDiscordFrames: 0,
+    discordToSipFrames: 0,
+    droppedOutputFrames: 0,
+  };
 
   private readonly ringPcm = ukRingTone48();
   private ringPos = 0;
@@ -104,9 +140,9 @@ export class AudioBridge {
     this.output.on('error', () => undefined);
   }
 
-  /** Wrap a fresh disposable stream (piped from the master output) in a resource. */
+  /** Wrap a fresh disposable object-mode stream (piped from master) in a resource. */
   private attachFreshResource(): ReturnType<typeof createAudioResource> {
-    const ps = new PassThrough();
+    const ps = new PassThrough({ objectMode: true });
     this.playerStream = ps;
     this.output.pipe(ps);
     const res = createAudioResource(ps, { inputType: StreamType.Opus });
@@ -116,8 +152,16 @@ export class AudioBridge {
 
   /** Attach the audio player to the voice connection and start ringing into it. */
   async startRinging(): Promise<void> {
-    this.codec = await OpusCodec.create(48000, 2);
-    this.deps.logger.info(`Opus backend: ${this.codec.backend}${this.codec.backend === 'native' ? ' (fallback — WASM unavailable)' : ''}`);
+    const mono = this.deps.discordVoiceMono === true;
+    this.codec = await OpusCodec.create(
+      48000,
+      mono ? 1 : 2,
+      this.deps.discordOpusBitrate ?? 96000,
+      this.deps.discordOpusComplexity,
+    );
+    this.deps.logger.info(
+      `Opus backend: ${this.codec.backend}${this.codec.backend === 'native' ? ' (fallback — WASM unavailable)' : ''} (Discord encode ${mono ? 'mono' : 'stereo'})`,
+    );
     const { connection } = this.deps;
     this.player.on('error', (err) => this.deps.logger.warn(`Discord audio player error: ${err.message}`));
     this.player.on(AudioPlayerStatus.Idle, () => {
@@ -125,9 +169,8 @@ export class AudioBridge {
       // @discordjs/voice ends a stream resource PERMANENTLY once it burns its
       // silence-padding frames during a >~100ms data gap, AND destroys the
       // resource's underlying stream on the state change (library source,
-      // state setter). Recovery therefore needs a FRESH disposable stream
-      // piped from our untouched master output — never the old stream, never
-      // the old resource ("Cannot play a resource that has already ended").
+      // state setter). Recovery needs a FRESH disposable stream piped from
+      // our untouched master output — never the old stream/resource.
       this.deps.logger.warn('Discord audio player went idle during call — recreating output resource');
       try {
         if (this.playerStream) {
@@ -150,17 +193,15 @@ export class AudioBridge {
     const resource = this.attachFreshResource();
     // Prime a cushion BEFORE play: the player polls the stream every 20ms and
     // treats an empty buffer as end-of-stream padding burn-down (see above).
-    // ~10 frames (200ms) of headroom absorbs tick/player phase skew and
-    // event-loop stalls without touching steady-state latency materially.
     this.primeOutput();
     connection.subscribe(this.player);
     this.player.play(resource);
     this.wireReceiver();
     this.wireConnectionLifecycle();
-    // Start the tick BEFORE awaiting Playing: the player only reaches Playing
-    // once frames flow into it, so awaiting first deadlock-waits the full
-    // timeout (live-verified bug: 5s delay + silent Discord playback).
-    this.startTick();
+    // Start the scheduler BEFORE awaiting Playing: the player only reaches
+    // Playing once frames flow into it, so awaiting first would deadlock-wait
+    // the full timeout (live-verified bug).
+    this.scheduler.start();
     try {
       await entersState(this.player, AudioPlayerStatus.Playing, 5000);
     } catch {
@@ -169,20 +210,41 @@ export class AudioBridge {
     this.deps.logger.info('Discord voice output stream started');
   }
 
-  /** Switch the bridge from ring tone to live SIP audio. */
-  goLive(): void {
-    if (this.mode === 'ringing') {
-      this.mode = 'live';
-      this.liveSinceMs = Date.now();
-      this.warnedNoRtp = false;
-      this.warnedSilentRtp = false;
-      this.firstRtpLogged = false;
-      this.firstAudioLogged = false;
-      this.maxDecodedEnergy = 0;
-      this.mixer.reset();
-      this.jitter.reset();
-      this.deps.logger.info('Bidirectional audio bridge active');
+  /**
+   * Switch the bridge from ring tone to live SIP audio. Creates the SIP codec
+   * instance for the negotiated session (G.711/G.722/Opus per SDP).
+   */
+  async goLive(): Promise<void> {
+    if (this.mode !== 'ringing') return;
+    const session = this.deps.sip.session();
+    if (session) {
+      try {
+        this.sipCodec = await createSipCodec(session.codecName, session.payloadType, {
+          opusBitrate: this.deps.sipOpusBitrate ?? 32000,
+          opusChannels: session.channels,
+        });
+        this.inResampler = new PolyphaseResampler(session.sampleRate, 48000);
+        this.outResampler = new PolyphaseResampler(48000, session.sampleRate);
+      } catch (err) {
+        this.deps.logger.error(`Failed to create SIP codec ${session.codecName}: ${(err as Error).message}`);
+        this.sipCodec = null;
+      }
     }
+    this.mode = 'live';
+    this.liveSinceMs = Date.now();
+    this.warnedNoRtp = false;
+    this.warnedSilentRtp = false;
+    this.firstRtpLogged = false;
+    this.firstAudioLogged = false;
+    this.maxDecodedEnergy = 0;
+    this.inAccum = new Int16Array(0);
+    this.outAccum = new Int16Array(0);
+    this.dtmfPcmQueue = [];
+    this.mixer.reset();
+    this.jitter.reset();
+    this.deps.logger.info(
+      `Bidirectional audio bridge active${this.sipCodec ? ` (SIP codec ${this.sipCodec.name} @${this.sipCodec.sampleRate} Hz)` : ' (no SIP codec — silence only)'}`,
+    );
   }
 
   /** Entry point for raw RTP packets from the SIP UA (already source-validated there). */
@@ -193,6 +255,9 @@ export class AudioBridge {
     const session = this.deps.sip.session();
     if (session && session.telephoneEventPt !== null && parsed.header.payloadType === session.telephoneEventPt) {
       return; // DTMF handled by the UA event path
+    }
+    if (parsed.header.payloadType === COMFORT_NOISE_PT) {
+      return; // RFC 3389 comfort noise: not audio, never feed the jitter buffer
     }
     this.jitter.push({
       sequenceNumber: parsed.header.sequenceNumber,
@@ -208,28 +273,66 @@ export class AudioBridge {
     }
   }
 
-  /** Queue in-band DTMF tones (used when RFC 2833 was not negotiated). */
+  /** Queue in-band DTMF tones as PCM at the SIP codec's sample rate (used when RFC 4733 was not negotiated). */
   sendDtmfInBand(digits: string): void {
+    if (!this.sipCodec) return;
+    this.dtmfPcmQueue.push(...generateDtmfPcmSequence(digits, this.sipCodec.sampleRate));
+  }
+
+  /** Sanitised per-direction audio statistics for /sip audio-stats (no audio, no identifiers). */
+  getAudioStats(): Record<string, string | number> {
+    const j = this.jitter.stats as unknown as Record<string, number>;
+    const m = this.mixer.getStats() as unknown as Record<string, number>;
+    const s = this.scheduler.stats;
     const session = this.deps.sip.session();
-    if (!session) return;
-    this.dtmfFrames.push(...generateDtmfSequence(digits, session.codec));
+    const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 100) / 100 : 0);
+    return {
+      'sip.codec': this.sipCodec ? this.sipCodec.name : session ? session.codecName : '—',
+      'sip.sampleRate': this.sipCodec ? this.sipCodec.sampleRate : session ? session.sampleRate : 0,
+      'sip.rtpClockRate': this.sipCodec ? this.sipCodec.rtpClockRate : session ? session.rtpClockRate : 0,
+      'sipToDiscord.packetsReceived': this.deps.metrics.get('rtp.packetsReceived'),
+      'sipToDiscord.packetsLostNetwork': num(j.lostNetwork),
+      'sipToDiscord.packetsOverflowDropped': num(j.overflowDropped),
+      'sipToDiscord.latePackets': num(j.latePackets),
+      'sipToDiscord.duplicates': num(j.duplicates),
+      'sipToDiscord.jitterUnderruns': num(j.underruns),
+      'sipToDiscord.jitterTargetDelayMs': num(j.targetDelayMs),
+      'sipToDiscord.bufferDepth': this.jitter.depth(),
+      'sipToDiscord.framesSentToDiscord': this.stats.sipToDiscordFrames,
+      'sipToDiscord.maxDecodedEnergy': Math.round(this.maxDecodedEnergy),
+      'discordToSip.framesSentToSip': this.stats.discordToSipFrames,
+      'discordToSip.mixerPeak': num(m.peak),
+      'discordToSip.mixerRms': num(m.rms),
+      'discordToSip.clippedFrames': num(m.clippedFrames),
+      'discordToSip.activeSpeakers': this.mixer.activeSpeakers().length,
+      'scheduler.ticks': s.ticks,
+      'scheduler.avgLatenessMs': num(this.scheduler.averageLatenessMs),
+      'scheduler.maxLatenessMs': num(s.maxLatenessMs),
+      'scheduler.skippedDeadlines': s.skippedDeadlines,
+      'output.droppedFrames': this.stats.droppedOutputFrames,
+    };
   }
 
   async stop(): Promise<void> {
     this.mode = 'stopped';
     this.intentionalLeave = true;
-    if (this.tickTimer) clearInterval(this.tickTimer);
-    this.tickTimer = null;
+    this.scheduler.stop();
     if (this.voiceLostTimer) clearTimeout(this.voiceLostTimer);
     this.voiceLostTimer = null;
     this.mixer.reset();
     this.jitter.reset();
     this.subscribedUsers.clear();
+    for (const entry of this.decoders.values()) {
+      entry.decoder?.then((d) => d.dispose()).catch(() => undefined);
+    }
+    this.decoders.clear();
+    this.sipCodec?.dispose();
+    this.sipCodec = null;
+    this.dtmfPcmQueue = [];
     if (this.playerStream) {
       this.output.unpipe(this.playerStream);
       this.playerStream = null;
     }
-    this.dtmfFrames = [];
     this.codec?.dispose();
     this.codec = null;
     try {
@@ -265,20 +368,37 @@ export class AudioBridge {
         return;
       }
       this.subscribedUsers.add(userId);
+      const entry = { decoder: null as Promise<OpusDecoderInstance> | null, chain: Promise.resolve() };
+      this.decoders.set(userId, entry);
       this.mixer.addInput(userId);
       stream.on('data', (opusPacket: Buffer) => {
-        if (this.mode !== 'live' || !this.codec) return;
-        try {
-          const pcmStereo = this.codec.decodeToStereoPcm48(opusPacket);
-          const mono = stereoPcmToMono(pcmStereo);
-          if (mono.length > 0) this.mixer.push(userId, mono);
-        } catch {
-          /* malformed packet: drop */
-        }
+        // Serialise per-user decode work on that user's own chain so packet
+        // order is preserved while speakers stay independent (M9 B1: each
+        // speaker gets a STATEFUL decoder of their own — sharing one decoder
+        // across interleaved streams destroys intelligibility, SNR ~2dB).
+        entry.chain = entry.chain
+          .then(async () => {
+            if (this.mode !== 'live') return;
+            try {
+              entry.decoder ??= OpusDecoderInstance.create(48000, 2).catch((err) => {
+                entry.decoder = null; // allow retry on a later packet
+                throw err;
+              });
+              const dec = await entry.decoder;
+              const pcmStereo = dec.decodeToStereoPcm48(opusPacket);
+              const mono = stereoPcmToMono(pcmStereo);
+              if (mono.length > 0) this.mixer.push(userId, mono);
+            } catch {
+              /* malformed packet / decoder init failure: drop */
+            }
+          })
+          .catch(() => undefined);
       });
       const cleanup = () => {
         this.subscribedUsers.delete(userId);
         this.mixer.removeInput(userId);
+        this.decoders.delete(userId);
+        entry.decoder?.then((d) => d.dispose()).catch(() => undefined);
       };
       stream.on('end', cleanup);
       stream.on('error', cleanup);
@@ -318,10 +438,30 @@ export class AudioBridge {
     });
   }
 
-  private startTick(): void {
-    if (this.tickTimer) return;
-    this.tickTimer = setInterval(() => this.tick(), TICK_MS);
-    this.tickTimer.unref?.();
+  /** Push ~200ms of frames into the output so the player never polls an empty stream. */
+  private primeOutput(frames = PRIME_FRAMES): void {
+    for (let i = 0; i < frames; i++) {
+      if (this.mode === 'ringing') this.pushRingFrame();
+      else this.pushSipAudioToDiscord();
+    }
+  }
+
+  /** Write one Opus packet to the master stream with a hard backpressure bound. */
+  private writePacket(packet: Buffer): boolean {
+    if (this.output.writableLength > MAX_OUTPUT_PACKETS_BUFFERED) {
+      this.stats.droppedOutputFrames++;
+      this.deps.metrics.inc('audio.outputDropped');
+      return false;
+    }
+    this.output.write(packet);
+    return true;
+  }
+
+  private frameToWireBuffer(frame48: Int16Array): Buffer {
+    if (this.deps.discordVoiceMono === true) {
+      return Buffer.from(frame48.buffer, frame48.byteOffset, frame48.byteLength);
+    }
+    return pcm16ToStereoBuffer(frame48);
   }
 
   private tick(): void {
@@ -333,55 +473,47 @@ export class AudioBridge {
         this.pushSipAudioToDiscord();
         this.pushDiscordAudioToSip();
       }
-      const lostDelta = this.jitter.stats.lost - this.lastJitterLost;
+      const j = this.jitter.stats;
+      const lostDelta = j.lost - this.lastJitterLost;
       if (lostDelta > 0) {
         this.deps.metrics.inc('rtp.packetsLost', lostDelta);
-        this.lastJitterLost = this.jitter.stats.lost;
+        this.lastJitterLost = j.lost;
       }
       this.deps.metrics.setGauge('audio.bufferDepth', this.jitter.depth());
       this.deps.metrics.setGauge('audio.activeSpeakers', this.mixer.activeSpeakers().length);
-      // One-way-audio watchdog (§6): if the SIP side sends no RTP shortly after
-      // answer, say so loudly and once — this is the classic NAT/provider RTP
-      // destination problem, distinct from Discord-side failures.
-      if (
-        this.mode === 'live' &&
-        !this.warnedNoRtp &&
-        this.liveSinceMs > 0 &&
-        Date.now() - this.liveSinceMs > 5000 &&
-        this.deps.metrics.get('rtp.packetsReceived') === 0
-      ) {
-        this.warnedNoRtp = true;
-        this.deps.logger.warn(
-          'No RTP packets received from the SIP caller 5s after answer: the caller will hear Discord, ' +
-            'but Discord will hear silence. Likely cause: provider RTP is not reaching this host ' +
-            '(NAT/firewall or wrong advertised RTP destination). Check /sip status counters and docs/DEPLOYMENT.md "Ports".',
-        );
-      }
-      if (
-        this.mode === 'live' &&
-        !this.warnedSilentRtp &&
-        this.liveSinceMs > 0 &&
-        Date.now() - this.liveSinceMs > 6000 &&
-        this.deps.metrics.get('rtp.packetsReceived') > 200 &&
-        this.maxDecodedEnergy < 80
-      ) {
-        this.warnedSilentRtp = true;
-        this.deps.logger.warn(
-          `Caller RTP is arriving (${this.deps.metrics.get('rtp.packetsReceived')} packets) but decoded audio is silent ` +
-            `(max frame energy ${Math.round(this.maxDecodedEnergy)}). Causes: provider sending comfort-noise/silence, ` +
-            'wrong codec negotiated vs actual media, or muted caller feed (/call unmute caller).',
-        );
-      }
+      const sj = this.scheduler.stats;
+      this.deps.metrics.setGauge('audio.schedulerAvgLatenessMs', Math.round(this.scheduler.averageLatenessMs * 100) / 100);
+      this.deps.metrics.setGauge('audio.schedulerMaxLatenessMs', Math.round(sj.maxLatenessMs * 100) / 100);
+      this.watchdogs();
     } catch (err) {
       this.deps.logger.warn(`Audio bridge tick error: ${(err as Error).message}`);
     }
   }
 
-  /** Push ~200ms of frames into the output so the player never polls an empty stream. */
-  private primeOutput(frames = 10): void {
-    for (let i = 0; i < frames; i++) {
-      if (this.mode === 'ringing') this.pushRingFrame();
-      else this.pushSipAudioToDiscord();
+  /** One-shot warnings distinguishing arrival vs content vs playback failures. */
+  private watchdogs(): void {
+    if (this.mode !== 'live' || this.liveSinceMs <= 0) return;
+    const ageMs = Date.now() - this.liveSinceMs;
+    if (!this.warnedNoRtp && ageMs > 5000 && this.deps.metrics.get('rtp.packetsReceived') === 0) {
+      this.warnedNoRtp = true;
+      this.deps.logger.warn(
+        'No RTP packets received from the SIP caller 5s after answer: the caller will hear Discord, ' +
+          'but Discord will hear silence. Likely cause: provider RTP is not reaching this host ' +
+          '(NAT/firewall or wrong advertised RTP destination). Check /sip status counters and docs/DEPLOYMENT.md "Ports".',
+      );
+    }
+    if (
+      !this.warnedSilentRtp &&
+      ageMs > 6000 &&
+      this.deps.metrics.get('rtp.packetsReceived') > 200 &&
+      this.maxDecodedEnergy < 80
+    ) {
+      this.warnedSilentRtp = true;
+      this.deps.logger.warn(
+        `Caller RTP is arriving (${this.deps.metrics.get('rtp.packetsReceived')} packets) but decoded audio is silent ` +
+          `(max frame energy ${Math.round(this.maxDecodedEnergy)}). Causes: provider sending comfort-noise/silence, ` +
+          'wrong codec negotiated vs actual media, or muted caller feed (/call unmute caller).',
+      );
     }
   }
 
@@ -392,52 +524,83 @@ export class AudioBridge {
       frame[i] = this.ringPcm[this.ringPos];
       this.ringPos = (this.ringPos + 1) % this.ringPcm.length;
     }
-    this.output.write(this.codec.encodeStereoPcm48(pcm16ToStereoBuffer(frame)));
+    this.writePacket(this.codec.encodeStereoPcm48(this.frameToWireBuffer(frame)));
   }
 
   private pushSipAudioToDiscord(): void {
-    if (!this.codec) return;
-    const session = this.deps.sip.session();
-    let samples48 = silenceFrame48();
-    if (session && !this.mutedCaller) {
-      // Resync if tick drift let the buffer saturate: discard oldest excess
-      // (audible as a tiny skip) rather than letting depth/latency run away.
+    if (!this.codec || !this.sipCodec || !this.inResampler) {
+      this.jitter.pull(); // drain one slot per tick to keep the buffer bounded
+      return;
+    }
+    const codec = this.sipCodec;
+    let pcm: Int16Array;
+    if (this.mutedCaller) {
+      this.jitter.pull();
+      pcm = new Int16Array(Math.round(codec.sampleRate * 0.02));
+    } else {
+      // Resync discard if tick drift saturated the buffer (audible as a tiny skip).
       while (this.jitter.depth() > 10) this.jitter.pull();
       const payload = this.jitter.pull();
       if (payload && payload.length > 0) {
-        const decoded = decodeG711(payload, session.codec);
+        pcm = codec.decode(payload);
         let energy = 0;
-        for (const s of decoded) energy += Math.abs(s);
-        energy = decoded.length > 0 ? energy / decoded.length : 0;
+        for (const s of pcm) energy += Math.abs(s);
+        energy = pcm.length > 0 ? energy / pcm.length : 0;
         if (energy > this.maxDecodedEnergy) this.maxDecodedEnergy = energy;
         if (energy > 80 && !this.firstAudioLogged) {
           this.firstAudioLogged = true;
           this.deps.logger.info('Caller audio decoded (first non-silent frame) — SIP->Discord path is live up to the player');
         }
-        samples48 = upsample8to48(decoded);
+      } else {
+        pcm = new Int16Array(Math.round(codec.sampleRate * 0.02));
       }
-    } else {
-      this.jitter.pull(); // drain one slot per tick to keep the buffer bounded
     }
-    this.output.write(this.codec.encodeStereoPcm48(pcm16ToStereoBuffer(samples48)));
+    const pcm48 = this.inResampler.process(pcm);
+    if (pcm48.length > 0) {
+      const merged = new Int16Array(this.inAccum.length + pcm48.length);
+      merged.set(this.inAccum, 0);
+      merged.set(pcm48, this.inAccum.length);
+      this.inAccum = merged;
+    }
+    while (this.inAccum.length >= FRAME_SAMPLES_48K) {
+      const frame = this.inAccum.slice(0, FRAME_SAMPLES_48K);
+      this.inAccum = this.inAccum.slice(FRAME_SAMPLES_48K);
+      if (this.writePacket(this.codec.encodeStereoPcm48(this.frameToWireBuffer(frame)))) {
+        this.stats.sipToDiscordFrames++;
+      }
+    }
   }
 
   private pushDiscordAudioToSip(): void {
-    const session = this.deps.sip.session();
-    if (!session) return;
-    let frame: Buffer;
-    const dtmf = this.dtmfFrames.shift();
-    if (dtmf) {
-      frame = dtmf;
-    } else if (!this.mutedDiscord) {
-      const mixed48 = this.mixer.pull();
-      frame = encodeG711(downsample48to8(mixed48), session.codec);
+    if (!this.sipCodec || !this.outResampler) return;
+    const codec = this.sipCodec;
+    const needed = Math.round(codec.sampleRate * 0.02);
+    let frame: Int16Array | null = null;
+
+    const dtmfFrame = this.dtmfPcmQueue.shift();
+    if (dtmfFrame) {
+      frame = dtmfFrame;
     } else {
-      this.mixer.pull();
-      frame = generateSilenceG711(session.codec);
+      const mixed48 = this.mixer.pull();
+      const src = this.mutedDiscord ? silenceFrame48() : mixed48;
+      const pcm = this.outResampler.process(src);
+      if (pcm.length > 0) {
+        const merged = new Int16Array(this.outAccum.length + pcm.length);
+        merged.set(this.outAccum, 0);
+        merged.set(pcm, this.outAccum.length);
+        this.outAccum = merged;
+      }
+      if (this.outAccum.length >= needed) {
+        frame = this.outAccum.slice(0, needed);
+        this.outAccum = this.outAccum.slice(needed);
+      }
     }
-    this.deps.sip.sendEncodedFrame(frame);
-    this.deps.metrics.inc('rtp.packetsSent');
+    if (!frame) return;
+    for (const pkt of codec.encode(frame)) {
+      this.deps.sip.sendEncodedFrame(pkt);
+      this.deps.metrics.inc('rtp.packetsSent');
+    }
+    this.stats.discordToSipFrames++;
   }
 }
 
