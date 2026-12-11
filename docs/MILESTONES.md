@@ -11,6 +11,11 @@ Discord builders 10 · guild-binding 6 · core/config/controller 8 · bridge/opu
 `npm run build` succeeds; `npm run diag` (v2) runs end-to-end locally and from a
 **simulated production install** of the deployment ZIP in a clean temp dir
 (32 packages, WASM Opus PASS, DAVE PASS, deploy-lockfile audit **0 vulnerabilities**).
+First live Wispbyte boot (2026-12-11): Node 22.23.4 image selected correctly and
+`npm install --omit=dev` succeeded on the real host (32 packages, ~10 s); boot then
+failed only because the ZIP had been unarchived into a subfolder
+(`Cannot find module '/home/container/dist/index.js'`) — `start.sh` is now
+self-locating (verified in simulated nested layout) and the guide documents the fix.
 
 **Nothing below is marked Real against live Discord/SIP/Wispbyte** — no accounts
 were available in the build environment, and mocked tests are not proof of live

@@ -24,6 +24,10 @@ Linux container, custom panel, `/home/container`). Runtime requirement:
    - **ZIP upload:** upload `discord-sip-bridge-deploy.zip` (built by
      `npm run package:deploy`) via Files → Upload and unarchive it in the
      instance root (~0.5 MB; SFTP is premium-only, the file manager is not).
+     After unarchiving, verify `start.sh`, `package.json` **and** `dist/`
+     are in the same folder — panel extractors often create a subfolder
+     (`discord-sip-bridge/…`). `start.sh` now auto-detects that subfolder
+     and starts from there, but the root layout is cleaner.
    - **Manual upload:** repo contents without `node_modules/`, `dist/`, `.git/`.
 3. **Enter credentials** in the panel's environment-variable editor (preferred)
    or in a `.env` file in the instance root (start from `.env.example`):
@@ -169,6 +173,7 @@ or passwords. Callers' numbers are masked in listen-mode output.
 | Audio glitches, event-loop WARNING | CPU throttling | One call at a time (enforced); no other tenants' work in container; check `runtime.cpuUserSec` growth in `/sip status` |
 | RSS climbs across calls | Resource leak | Report it with `/sip status` metrics + diag report (should not happen; teardown is idempotent) |
 | Bot silent in a *different* server | Guild binding | Working as designed — configure from the bound guild or set `DISCORD_GUILD_ID` |
+| `Cannot find module '/home/container/dist/index.js'` at boot | ZIP unarchived into a subfolder | Move the folder's contents (`dist/`, `package.json`, `start.sh`, …) into the server root, **or** just restart — current `start.sh` auto-detects `discord-sip-bridge/dist/` and starts from there (it also runs `npm install` if `node_modules` is missing next to `dist/`) |
 
 ## Discord bot creation (one-time)
 

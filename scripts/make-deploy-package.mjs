@@ -75,7 +75,37 @@ try {
 // 5. Operator files
 fs.copyFileSync(path.join(root, '.env.example'), path.join(staging, '.env.example'));
 fs.writeFileSync(path.join(staging, 'data', '.gitkeep'), '');
-fs.writeFileSync(path.join(staging, 'start.sh'), '#!/bin/sh\nexec node dist/index.js\n');
+fs.writeFileSync(
+  path.join(staging, 'start.sh'),
+  [
+    '#!/bin/sh',
+    '# Self-locating starter: works whether the package was unzipped into the',
+    '# server root or into a subfolder (a common panel-extract outcome).',
+    'cd "$(dirname "$0")" 2>/dev/null || true',
+    'if [ ! -f dist/index.js ]; then',
+    '  for d in discord-sip-bridge discord-sip-bridge-deploy; do',
+    '    if [ -f "$d/dist/index.js" ]; then',
+    '      echo "[start] Found application in subfolder $d/ — starting from there."',
+    '      echo "[start] (Tip: move the files to the server root to silence this.)"',
+    '      cd "$d"',
+    '      break',
+    '    fi',
+    '  done',
+    'fi',
+    'if [ ! -f dist/index.js ]; then',
+    '  echo "[start] ERROR: dist/index.js not found here. Directory contents:"',
+    '  ls -la',
+    '  echo "[start] Fix: unzip discord-sip-bridge-deploy.zip so that start.sh, package.json and dist/ are in the SAME folder (server root recommended), then start again."',
+    '  exit 1',
+    'fi',
+    'if [ ! -d node_modules ]; then',
+    '  echo "[start] node_modules missing — installing production dependencies..."',
+    '  npm install --omit=dev --no-audit --no-fund || exit 1',
+    'fi',
+    'exec node dist/index.js',
+    '',
+  ].join('\n'),
+);
 fs.writeFileSync(
   path.join(staging, 'DEPLOY.txt'),
   [
