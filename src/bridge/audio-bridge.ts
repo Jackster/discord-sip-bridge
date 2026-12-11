@@ -62,9 +62,17 @@ export class AudioBridge {
   // capacity 5, depth pinned at 4-5). Excess beyond 10 is discarded per tick
   // in pushSipAudioToDiscord() so latency stays bounded.
   private readonly jitter = new JitterBuffer({ capacity: 12 });
+  /**
+   * Master output stream: the tick writes Opus frames here; a per-resource
+   * PassThrough piped from it is what the voice library actually plays.
+   * NEVER hand the master stream to createAudioResource: @discordjs/voice
+   * destroys the resource's playStream on every state change away from it
+   * (verified in library source), which would kill our only output forever.
+   */
   private readonly output = new PassThrough();
+  private playerStream: PassThrough | null = null;
   private readonly player = createAudioPlayer();
-  /** The single continuous output resource (replayed if the player idles). */
+  /** The current output resource (recreated fresh whenever the player idles). */
   private resource: ReturnType<typeof createAudioResource> | null = null;
   private mode: BridgeMode = 'ringing';
   private tickTimer: NodeJS.Timeout | null = null;
@@ -91,6 +99,19 @@ export class AudioBridge {
 
   constructor(deps: BridgeDeps) {
     this.deps = deps;
+    // The library destroys per-resource streams; if that error ever propagates
+    // through the pipe into the master stream, swallow it instead of crashing.
+    this.output.on('error', () => undefined);
+  }
+
+  /** Wrap a fresh disposable stream (piped from the master output) in a resource. */
+  private attachFreshResource(): ReturnType<typeof createAudioResource> {
+    const ps = new PassThrough();
+    this.playerStream = ps;
+    this.output.pipe(ps);
+    const res = createAudioResource(ps, { inputType: StreamType.Opus });
+    this.resource = res;
+    return res;
   }
 
   /** Attach the audio player to the voice connection and start ringing into it. */
@@ -101,15 +122,19 @@ export class AudioBridge {
     this.player.on('error', (err) => this.deps.logger.warn(`Discord audio player error: ${err.message}`));
     this.player.on(AudioPlayerStatus.Idle, () => {
       if (this.mode === 'stopped') return;
-      // @discordjs/voice ends a stream resource PERMANENTLY once it has burned
-      // through its silence-padding frames during a >~100ms data gap (routine
-      // on a throttled CPU): the same resource can never be played again
-      // ("Cannot play a resource that has already ended"). The underlying
-      // PassThrough is still alive, so wrap it in a FRESH resource instead.
+      // @discordjs/voice ends a stream resource PERMANENTLY once it burns its
+      // silence-padding frames during a >~100ms data gap, AND destroys the
+      // resource's underlying stream on the state change (library source,
+      // state setter). Recovery therefore needs a FRESH disposable stream
+      // piped from our untouched master output — never the old stream, never
+      // the old resource ("Cannot play a resource that has already ended").
       this.deps.logger.warn('Discord audio player went idle during call — recreating output resource');
       try {
-        const fresh = createAudioResource(this.output, { inputType: StreamType.Opus });
-        this.resource = fresh;
+        if (this.playerStream) {
+          this.output.unpipe(this.playerStream);
+          this.playerStream = null;
+        }
+        const fresh = this.attachFreshResource();
         this.primeOutput();
         this.player.play(fresh);
       } catch (err) {
@@ -122,8 +147,7 @@ export class AudioBridge {
         this.deps.logger.info('Discord audio player is now Playing');
       }
     });
-    const resource = createAudioResource(this.output, { inputType: StreamType.Opus });
-    this.resource = resource;
+    const resource = this.attachFreshResource();
     // Prime a cushion BEFORE play: the player polls the stream every 20ms and
     // treats an empty buffer as end-of-stream padding burn-down (see above).
     // ~10 frames (200ms) of headroom absorbs tick/player phase skew and
@@ -201,6 +225,10 @@ export class AudioBridge {
     this.mixer.reset();
     this.jitter.reset();
     this.subscribedUsers.clear();
+    if (this.playerStream) {
+      this.output.unpipe(this.playerStream);
+      this.playerStream = null;
+    }
     this.dtmfFrames = [];
     this.codec?.dispose();
     this.codec = null;
