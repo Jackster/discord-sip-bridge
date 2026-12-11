@@ -56,6 +56,11 @@ Phone/SIP provider                         Discord
   caller hears everyone simultaneously, and everyone in the channel hears the
   caller. No auto-answering in empty channels unless you configure it.
 
+> **What's new:** see [`CHANGELOG.md`](CHANGELOG.md) — v0.2.0 adds HD codecs
+> (G.722 + SIP Opus negotiation), the rebuilt audio pipeline (per-speaker
+> decoders, polyphase resampling, adaptive jitter buffer, soft-limiter mixer),
+> `/sip audio-stats`, diagnostics v2, and single-port hosting support.
+
 ## Requirements
 
 - **Node.js ≥ 22.12** (22 or 24 recommended)
