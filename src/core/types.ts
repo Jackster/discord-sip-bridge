@@ -73,6 +73,16 @@ export interface EnvConfig {
   sipRegisterInterval: number;
   /** Keepalive seconds: TCP/TLS CRLF ping (RFC 5626) and UDP OPTIONS cadence. */
   sipKeepAliveInterval: number;
+  /** Codec negotiation preference, most preferred first (M9). */
+  codecPreference: string[];
+  /** Bitrate for SIP-bound Opus when an Opus session is negotiated. */
+  sipOpusBitrate: number;
+  /** Discord-bound Opus encoder bitrate (M9 Phase D; default 96000). */
+  discordOpusBitrate: number;
+  /** Discord-bound Opus encoder complexity 0–10 (default 9). */
+  discordOpusComplexity: number;
+  /** Encode Discord-bound audio as mono instead of stereo (default false). */
+  discordVoiceMono: boolean;
 
   sipLocalPort: number;
   rtpPortMin: number;

@@ -62,6 +62,8 @@ export interface BotServices {
   unregisterSip(): Promise<void>;
   runDiagnostics(): Promise<{ lines: string[] }>;
   metricsSnapshot(): Record<string, string | number>;
+  /** Sanitised per-direction audio statistics (counts/levels only, no audio/identifiers). */
+  audioStats(): Record<string, string | number>;
 }
 
 /**
@@ -210,6 +212,9 @@ function buildSlashCommands() {
       sub.setName('setup').setDescription('Run the guided setup wizard'),
     )
     .addSubcommand((sub) => sub.setName('status').setDescription('Show bridge status'))
+    .addSubcommand((sub) =>
+      sub.setName('audio-stats').setDescription('Show per-direction audio pipeline statistics'),
+    )
     .addSubcommand((sub) =>
       sub.setName('register').setDescription('Register with the SIP provider'),
     )
@@ -382,6 +387,23 @@ export function createBot(svc: BotServices): {
     switch (subcommand) {
       case 'setup': {
         await startSetupWizard(interaction, svc);
+        return;
+      }
+
+      case 'audio-stats': {
+        const stats = svc.audioStats();
+        const lines = Object.entries(stats)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join('\n');
+        const embed = new EmbedBuilder()
+          .setTitle('Audio pipeline statistics')
+          .setColor(0x5865f2)
+          .setDescription(
+            'Per-direction counters (no audio content). `sipToDiscord.*` = caller→Discord, ' +
+              '`discordToSip.*` = Discord→caller. Live values during a call; counters reset per call/boot.',
+          )
+          .addFields({ name: 'Statistics', value: truncate(lines || '(none — no active bridge)', 1024) });
+        await interaction.reply({ embeds: [embed], ephemeral: true });
         return;
       }
 

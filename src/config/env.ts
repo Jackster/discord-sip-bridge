@@ -78,6 +78,11 @@ export function loadEnv(cwd: string = process.cwd()): EnvConfig {
     sipDisplayName: pick(vars, 'SIP_DISPLAY_NAME', 'Discord Phone'),
     sipRegisterInterval: pickInt(vars, 'SIP_REGISTER_INTERVAL', 300),
     sipKeepAliveInterval: Math.min(300, Math.max(5, pickInt(vars, 'SIP_KEEPALIVE_INTERVAL', 30))),
+    codecPreference: parseCodecPreference(vars['SIP_CODEC_PREFERENCE']),
+    sipOpusBitrate: Math.min(512000, Math.max(8000, pickInt(vars, 'SIP_OPUS_BITRATE', 32000))),
+    discordOpusBitrate: Math.min(512000, Math.max(16000, pickInt(vars, 'DISCORD_OPUS_BITRATE', 96000))),
+    discordOpusComplexity: Math.min(10, Math.max(0, pickInt(vars, 'DISCORD_OPUS_COMPLEXITY', 9))),
+    discordVoiceMono: ['1', 'true', 'yes'].includes((vars['DISCORD_VOICE_MONO'] ?? '').toLowerCase()),
     sipLocalPort: pickInt(vars, 'SIP_LOCAL_PORT', 5060),
     rtpPortMin: pickInt(vars, 'RTP_PORT_MIN', 10000),
     rtpPortMax: pickInt(vars, 'RTP_PORT_MAX', 10010),
@@ -86,6 +91,20 @@ export function loadEnv(cwd: string = process.cwd()): EnvConfig {
     logLevel: pick(vars, 'LOG_LEVEL', 'info'),
     configPath: pick(vars, 'CONFIG_PATH', './data/config.json'),
   };
+}
+
+const VALID_CODECS = new Set(['OPUS', 'G722', 'PCMA', 'PCMU']);
+
+/** Parse SIP_CODEC_PREFERENCE ("opus,g722,pcma,pcmu"); invalid/empty → M9 default order. */
+export function parseCodecPreference(raw: string | undefined): string[] {
+  const fallback = ['OPUS', 'G722', 'PCMA', 'PCMU'];
+  if (!raw) return fallback;
+  const parsed = raw
+    .split(',')
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => VALID_CODECS.has(s));
+  const unique = [...new Set(parsed)];
+  return unique.length > 0 ? unique : fallback;
 }
 
 export function sipConfigured(env: EnvConfig): boolean {

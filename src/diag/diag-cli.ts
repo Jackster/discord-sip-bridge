@@ -102,6 +102,7 @@ async function runListenMode(
     rtpPortMax: env.rtpPortMax,
     registerInterval: env.sipRegisterInterval,
     keepAliveIntervalSeconds: env.sipKeepAliveInterval,
+    codecPreference: env.codecPreference,
     log: logger,
   });
 

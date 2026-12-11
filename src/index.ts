@@ -41,6 +41,7 @@ async function main(): Promise<void> {
       rtpPortMax: env.rtpPortMax,
       registerInterval: env.sipRegisterInterval,
       keepAliveIntervalSeconds: env.sipKeepAliveInterval,
+      codecPreference: env.codecPreference,
       onRtpPacket: (pkt) => onRtpPacket(pkt),
       log: logger,
     });
@@ -82,6 +83,7 @@ async function main(): Promise<void> {
       const report = await runDiagnostics(env);
       return { lines: report.lines };
     },
+    audioStats: () => controller.audioStats(),
     metricsSnapshot: () =>
       metrics.snapshot({
         'call.state': controller.currentState,

@@ -631,6 +631,7 @@ async function probeSipRegistration(
     rtpPortMax: env.rtpPortMax,
     registerInterval: env.sipRegisterInterval,
     keepAliveIntervalSeconds: env.sipKeepAliveInterval,
+    codecPreference: env.codecPreference,
     log: silentLogger,
   });
 

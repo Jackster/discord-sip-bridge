@@ -8,8 +8,7 @@ import { maskCallerId } from './types';
 import type { ConfigStore } from '../config/store';
 import type { Logger } from '../util/logger';
 import type { Metrics } from './metrics';
-import type { CodecKind } from '../media/g711';
-import { AudioBridge, SipAudioPort } from '../bridge/audio-bridge';
+import { AudioBridge, SipAudioPort, SipSessionView } from '../bridge/audio-bridge';
 import { CallNotifier, NotificationState } from '../discord/notifications';
 
 /** Structural subset of SipUa as used by the controller. */
@@ -24,7 +23,7 @@ export interface SipUaLike extends SipAudioPort {
   rejectPending(statusCode?: number): void;
   hangup(): Promise<void>;
   sendDtmf(digit: string): Promise<boolean>;
-  session(): { codec: CodecKind; payloadType: number; telephoneEventPt: number | null } | null;
+  session(): SipSessionView | null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   on(event: string, listener: (...args: any[]) => void): unknown;
 }
@@ -81,6 +80,14 @@ export class CallController {
 
   sipRegistered(): boolean {
     return this.ua?.isRegistered() ?? false;
+  }
+
+  /** Sanitised per-direction audio statistics for /sip audio-stats (zeros when idle). */
+  audioStats(): Record<string, string | number> {
+    if (!this.bridge) {
+      return { 'call.state': this.state, 'bridge.active': 'no' };
+    }
+    return { ...this.bridge.getAudioStats(), 'call.state': this.state };
   }
 
   private isRinging(): boolean {
@@ -390,6 +397,10 @@ export class CallController {
       onVoiceLost: () => {
         void this.onVoiceLost();
       },
+      discordOpusBitrate: this.deps.env.discordOpusBitrate,
+      discordOpusComplexity: this.deps.env.discordOpusComplexity,
+      discordVoiceMono: this.deps.env.discordVoiceMono,
+      sipOpusBitrate: this.deps.env.sipOpusBitrate,
     });
     await this.bridge.startRinging();
   }
@@ -397,7 +408,7 @@ export class CallController {
   private async onCallAnswered(): Promise<void> {
     if (this.state !== 'CONNECTING' && this.state !== 'RINGING') return;
     this.clearRingTimer();
-    this.bridge?.goLive();
+    await this.bridge?.goLive();
     if (this.summary) {
       this.summary.answeredAt = Date.now();
       if (!this.summary.answeredBy) this.summary.answeredBy = 'Discord user';
