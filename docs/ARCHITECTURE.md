@@ -128,6 +128,49 @@ RTP ─► jitter buffer (100 ms)               receiver.subscribe(userId, opus)
 - If Discord voice is lost for >5 s mid-call, the controller hangs up the
   SIP leg rather than leaving the caller connected to silence.
 
+## M9 audio pipeline & HD codecs (added 2026-12-11)
+
+Measured defects in the original pipeline (scripts/quality-baseline.mjs) and their fixes:
+
+- **Shared Opus decoder across speakers** destroyed intelligibility (SNR ~2 dB
+  interleaved two-speaker test). Now one stateful `OpusDecoderInstance` per Discord
+  speaker, with per-user serialised decode chains; measured ~120 dB (≈bit-identical).
+- **Byte-stream packet boundaries** were timing-dependent luck. The bridge now uses
+  object-mode streams throughout (one stream item == one Opus packet), a master stream
+  piped into disposable per-resource streams (the voice library destroys a resource's
+  underlying stream on every state change — verified in its source), a 200 ms priming
+  cushion, and recreate-on-idle recovery.
+- **Scheduling:** `setInterval` replaced by a monotonic `DeadlineScheduler` (deadline
+  accounting, skipped-deadline resync, no burst catch-up; lateness metrics via
+  `/sip audio-stats`).
+- **Jitter buffer:** arrival-deadline adaptive playout (40–80 ms target), split loss
+  accounting (network vs overflow vs late vs duplicates), wrap-safe sequencing,
+  variable packet durations. Live baseline had shown ~27% loss at the old 5-packet
+  fixed queue on the throttled host; capacity is now 12 with per-tick resync discard.
+- **Resamplers:** windowed-sinc polyphase FIR (stateful, exact rational phase),
+  replacing linear interpolation/box average. Measured: image rejection 5.1→69.9 dB,
+  alias rejection 0→>87 dB, passband droop −2.7 dB→0.00 dB @3.4 kHz.
+- **Mixer:** tanh soft limiter (bound = ceiling·32767, never hard-clips) + gentle
+  AGC (±12 dB, frozen in silence) + peak/RMS/clipping metrics.
+- **Codec abstraction** (`src/media/codec.ts`): every SIP codec presents the same
+  mono-PCM-at-its-own-rate interface. Negotiation preference Opus → G.722 → PCMA →
+  PCMU (`SIP_CODEC_PREFERENCE`), selecting only codecs present in the remote SDP;
+  RTP timestamps advance by the negotiated **clock rate**, never payload byte length.
+- **G.722:** self-contained TS implementation transliterated from the public-domain
+  SpanDSP/CMU reference; bit-exact vs ITU G.191 conformance vectors in tests
+  (no usable maintained JS package exists — `docs/G722-NOTES.md`).
+- **SIP Opus:** RFC 7587 via the existing libopus-wasm (raw API): dynamic PTs,
+  `opus/48000/<ch>` + `useinbandfec=1` answer fmtp, native PLC, variable durations.
+  No packet forwarding shortcut — decode→mix→encode keeps multi-speaker mixing correct.
+- **Discord Opus (Phase D):** bitrate configurable (`DISCORD_OPUS_BITRATE`, default
+  96 kbps), complexity configurable (`DISCORD_OPUS_COMPLEXITY`, default 9), optional
+  mono encode (`DISCORD_VOICE_MONO`, off by default — stereo remains the safe choice).
+
+Verification: `docs/QUALITY.md` (before/after bench, CPU table ≤0.9% core per op at
+realtime rates, 60-minute-equivalent soak flat, latency budget ~64–106 ms, WAV samples
+in `quality-samples/`). HD negotiation against a real provider remains operator-verified
+per call via the `[sip] call media negotiated` log line and `/sip audio-stats`.
+
 ## Discord layer
 
 - Bot account only (`DISCORD_TOKEN`), intents: Guilds + GuildVoiceStates

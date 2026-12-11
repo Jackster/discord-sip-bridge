@@ -380,6 +380,8 @@ Further reading:
 - [`docs/SIP-REVIEW.md`](docs/SIP-REVIEW.md) — SIP UA RFC review & residual risks
 - [`docs/OPUS-BENCHMARK.md`](docs/OPUS-BENCHMARK.md) — native vs WASM Opus measurements
 - [`docs/GITHUB-DEPLOYMENT.md`](docs/GITHUB-DEPLOYMENT.md) — Wispbyte GitHub integration notes
+- [`docs/QUALITY.md`](docs/QUALITY.md) — audio quality benchmarks (before/after, WAV samples)
+- [`docs/G722-NOTES.md`](docs/G722-NOTES.md) — G.722 research & license trail
 - [`docs/RESEARCH.md`](docs/RESEARCH.md) — hosting/library feasibility research
 
 ## Known limitations

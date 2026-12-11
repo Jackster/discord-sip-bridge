@@ -5,9 +5,10 @@ Legend: **Impl** = implemented in code · **Auto** = verified by automated tests
 without resources only the project owner has (Wispbyte instance, Discord bot
 token, SIP account, phones/Discord clients).
 
-Automated evidence (updated 2026-12-11, M8): `npm run typecheck` clean;
-`npm test` **100/100 pass** (media 33 · SIP unit+loopback+RFC-review 41 ·
-Discord builders 10 · guild-binding 6 · core/config/controller 8 · bridge/opus 2).
+Automated evidence (updated 2026-12-11, M9): `npm run typecheck` clean;
+`npm test` **150/150 pass** (media 61 · SIP unit+loopback+RFC-review 41 ·
+codecs/G.722 18 · Discord builders 10 · guild-binding 6 · core/config/controller 8 ·
+bridge/opus 2 · quality 4).
 `npm run build` succeeds; `npm run diag` (v2) runs end-to-end locally and from a
 **simulated production install** of the deployment ZIP in a clean temp dir
 (32 packages, WASM Opus PASS, DAVE PASS, deploy-lockfile audit **0 vulnerabilities**).
@@ -140,6 +141,31 @@ checklist in DEPLOYMENT.md §7.
 6. `npm run diag -- --listen 60` → dial the number → expect INVITE PASS (proves inbound path on this host).
 7. Restore startup command, start bot, `/sip setup` in Discord, `/sip status`.
 8. Dial again; answer from Discord; verify two-way audio, then run the §18 scenarios (missed/rejected/cancelled/concurrent-busy/repeat calls).
+
+## M9 — HD voice & audio quality
+
+| Phase | Status |
+|---|---|
+| A — Baseline audit | Impl · Auto (`scripts/quality-baseline.mjs`): shared-decoder SNR 1.9/1.5 dB; resampler image rejection 5.1 dB, alias 0 dB, droop −2.7 dB; live jitter loss ~27% at old buffer |
+| B1 — Per-speaker Opus decoders | Impl · Auto (separate decoders ≈120 dB vs reference in bench + `test/quality.test.ts` 5-speaker interleave regression; disposed on stream end/stop) |
+| B2 — Opus packet boundaries | Impl · Auto (object-mode streams end-to-end, master→disposable piped streams, bounded backpressure drop counter) |
+| B3 — Deadline scheduling | Impl · Auto (`DeadlineScheduler`: monotonic deadlines, skip-resync, no burst catch-up; lateness/skips in `/sip audio-stats`) |
+| B4 — Adaptive jitter buffer | Impl · Auto (arrival-deadline playout, 40–80 ms adaptive target, split network/overflow/late/duplicate accounting, PLC counting, wrap + variable durations) |
+| B5 — Polyphase FIR resampler | Impl · Auto (image 5.1→69.9 dB, alias 0→>87 dB, passband 0.00 dB @3.4 kHz, streaming exact counts; CPU ≤0.9% core/op at realtime) |
+| B6 — Mixer/limiter/AGC | Impl · Auto (tanh soft limiter bounded at ceiling, gentle ±12 dB AGC frozen in silence, peak/RMS/clipping metrics; `test/media2.test.ts`) |
+| C1 — Codec abstraction | Impl · Auto (`AudioCodec` interface; UA timestamps advance by negotiated clock, never byte length; session exposes sampleRate/clock/channels) |
+| C2 — G.722 | Impl · Auto — **bit-exact vs ITU G.191 conformance vectors** (encode+decode), SNR 62.6 dB@300 Hz → 27.4 dB@6 kHz, 10 s drift 0.00 dB. No maintained JS package existed; transliterated from public-domain SpanDSP/CMU reference (`docs/G722-NOTES.md`). **Live: pending** a provider offering G722 in SDP |
+| C3 — SIP Opus | Impl · Auto (RFC 7587 via libopus-wasm raw API: dynamic PTs, fmtp `useinbandfec=1`, native PLC, variable durations; ~35.9 dB short-window SNR in codecs tests — Phase E notes long-window phase-drift caveat, segmental median 26.7 dB). Decode→mix→encode (no packet forwarding) by design. **Live: pending** a provider offering Opus in SDP |
+| C4 — Preference | Impl · Auto (`SIP_CODEC_PREFERENCE`, default `opus,g722,pcma,pcmu`; only mutually-supported codecs selected; negotiated codec logged per call; DTMF via RFC 4733 for all codecs + PCM in-band fallback) |
+| D — Discord Opus quality | Impl (`DISCORD_OPUS_BITRATE` default 96000, `DISCORD_OPUS_COMPLEXITY` default 9 best-effort, `DISCORD_VOICE_MONO` opt-in off). Mono live compatibility **not** verified — default stereo retained |
+| E — Quality verification | Impl · Auto (`scripts/quality-bench.mts`, `docs/QUALITY.md`, 6 WAV samples in `quality-samples/` generated from synthetic fixtures only, `test/quality.test.ts` (5-speaker interleave, jitter chain corr 0.94, variable durations, mixer bound). Soak simulation: 180k frames (60 min) in 49.8 s, flat heap (11.8→12.3 MB), 0 anomalies, jitter lost=0. CPU/op ≤0.9% of one core at realtime rates (dev host; Wispbyte live CPU was ~4% of a core in calls pre-M9) |
+| F — Deployment compat | ZIP rebuilt with M9 code (WASM-first unchanged, no new deps, no ffmpeg/Asterisk). **Live HD confirmation pending operator dial test**: Pull → restart → call → check `[sip] call media negotiated` line + `/sip audio-stats` + listen |
+
+Evidence (2026-12-11): `npm test` **150/150 pass** (~18 s), typecheck clean.
+Nothing in M9 is claimed live-verified for HD codecs until a real provider
+offers G.722/Opus in SDP on a live call. Audio *quality* improvements
+(B1/B2/B4/B5/B6) apply to G.711 calls immediately and are operator-audible
+on the next dial test.
 
 ## Known limitations (v1)
 
